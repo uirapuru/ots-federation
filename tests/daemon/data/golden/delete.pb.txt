@@ -1,0 +1,9 @@
+sendTime: 1790762880000
+startTime: 1790762880000
+staleTime: 1790762900000
+ce: 9999999.0
+le: 9999999.0
+uid: "0a6f5c1e-8d2b-4b7a-a1c3-9e8f7d6c5b4a"
+type: "t-x-d-d"
+coordSource: "h-g-i-g-o"
+other: "<detail>\n    <link uid=\"8f0c1d52-6b1e-4d7a-9c55-3e2f1a0b9d11\" relation=\"none\" type=\"none\"/>\n    <__forcedelete/>\n  </detail>"

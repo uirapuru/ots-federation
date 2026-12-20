@@ -1,0 +1,12 @@
+sendTime: 1790762820000
+startTime: 1790762820000
+staleTime: 1790849220000
+lat: 51.107883
+lon: 17.038538
+hae: 152.3
+ce: 9.9
+le: 9999999.0
+uid: "ANDROID-alfa000000000001-9-1-1"
+type: "b-a-o-tbl"
+coordSource: "h-e"
+other: "<detail>\n    <link uid=\"ANDROID-alfa000000000001\" type=\"a-f-G-U-C\" relation=\"p-p\"/>\n    <contact callsign=\"ALFA-Alert\"/>\n    <emergency type=\"911 Alert\">ALFA</emergency>\n  </detail>"

@@ -1,0 +1,13 @@
+sendTime: 1790762760000
+startTime: 1790762760000
+staleTime: 1790849160000
+lat: 51.107883
+lon: 17.038538
+hae: 9999999.0
+ce: 9999999.0
+le: 9999999.0
+uid: "GeoChat.ANDROID-alfa000000000001.ANDROID-bravo0000000001.7c9f0e2a"
+type: "b-t-f"
+coordSource: "h-g-i-g-o"
+other: "<detail>\n    <__chat parent=\"RootContactGroup\" groupOwner=\"false\" messageId=\"7c9f0e2a\" chatroom=\"BRAVO\" id=\"ANDROID-bravo0000000001\" senderCallsign=\"ALFA\">\n      <chatgrp id=\"ANDROID-bravo0000000001\" uid0=\"ANDROID-alfa000000000001\" uid1=\"ANDROID-bravo0000000001\"/>\n    </__chat>\n    <link uid=\"ANDROID-alfa000000000001\" type=\"a-f-G-U-C\" relation=\"p-p\"/>\n    <marti><dest callsign=\"BRAVO\"/></marti>\n    <remarks source=\"BAO.F.ATAK.ANDROID-alfa000000000001\" to=\"ANDROID-bravo0000000001\" time=\"2026-09-30T10:06:00.000Z\">widzisz mnie?</remarks>\n  </detail>"
+ptpCallsigns: "BRAVO"

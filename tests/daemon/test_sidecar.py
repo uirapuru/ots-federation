@@ -1,0 +1,1048 @@
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aio_pika import ExchangeType
+
+from ots_federation_daemon.proto import fig_pb2
+from ots_federation_daemon import main as sidecar_main
+from ots_federation_daemon.config import GroupIdentity, Snapshot
+from ots_federation_daemon.federations import FederationEntry, Scope
+from ots_federation_daemon.hub_link import HubUnavailable
+from ots_federation_daemon.metrics import Metrics
+from ots_federation_daemon.missions import MissionRecord
+from ots_federation_daemon.rabbit import QUEUE_ARGUMENTS
+from ots_federation_daemon.sidecar import Settings, SettingsError, Sidecar
+from tests.daemon.fake_hub import start_fake_hub, wait_until
+from tests.daemon.fake_ots import FakeOts, free_port
+from tests.daemon.test_router import mission_object
+from tests.daemon.tls_material import HUB_NAME, hub_material, ots_material, write_identity, write_sidecar_tls
+
+POSITION = (Path(__file__).parent / "data" / "cot" / "position.xml").read_text()
+
+
+class FakeHub:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.configured = []
+        self.connected = False
+        self.sent = []
+        self.error = None
+
+    def configure(self, groups, *, reconnect=False):
+        self.configured.append((list(groups), reconnect))
+
+    async def send(self, event):
+        if self.error is not None:
+            raise self.error
+        self.sent.append(event)
+
+    async def run(self):
+        await asyncio.Event().wait()
+
+
+class FakeSocket:
+    def __init__(self, group, username, identity, *, port, on_drop):
+        self.group, self.username, self.port = group, username, port
+        self.submitted = []
+
+    def submit(self, cot):
+        self.submitted.append(cot)
+
+    async def run(self):
+        await asyncio.Event().wait()
+
+
+class FakeQueue:
+    def __init__(self, name, arguments):
+        self.name, self.arguments = name, arguments
+        self.bindings = set()
+        self.consumer = None
+        self.deleted = False
+
+    async def bind(self, exchange, routing_key=None):
+        self.bindings.add((exchange.name, routing_key))
+
+    async def unbind(self, exchange, routing_key=None):
+        self.bindings.discard((exchange.name, routing_key))
+
+    async def consume(self, callback):
+        await asyncio.sleep(0)  # jak prawdziwe RPC: oddaje sterowanie w trakcie
+        self.consumer = callback
+        return f"tag-{self.name}"
+
+    async def cancel(self, tag):
+        self.consumer = None
+
+    async def declare(self):
+        return SimpleNamespace(message_count=7)
+
+    async def delete(self, *, if_unused=True, if_empty=True):
+        raise AssertionError("usuwanie kolejki musi isc przez kanal (RobustChannel.queue_delete)")
+
+
+class FakeChannel:
+    def __init__(self):
+        self.queues, self.exchanges, self.prefetch = {}, {}, None
+        self.declared = []
+        self.deleted = []
+
+    async def set_qos(self, prefetch_count):
+        self.prefetch = prefetch_count
+
+    async def declare_exchange(self, name, type, *, durable):
+        exchange = SimpleNamespace(name=name, type=type, durable=durable)
+        self.exchanges[name] = exchange
+        return exchange
+
+    async def declare_queue(self, name, *, durable, arguments):
+        assert durable
+        self.declared.append(name)
+        await asyncio.sleep(0)  # jak prawdziwe RPC: oddaje sterowanie w trakcie
+        return self.queues.setdefault(name, FakeQueue(name, arguments))
+
+    async def queue_delete(self, queue_name, *, if_unused=False, if_empty=False):
+        assert (if_unused, if_empty) == (False, False)
+        self.deleted.append(queue_name)
+        self.queues[queue_name].deleted = True
+
+
+class FakeConnection:
+    def __init__(self):
+        self.channel_object = FakeChannel()
+        self.kwargs = None
+
+    async def channel(self):
+        return self.channel_object
+
+    async def close(self):
+        pass
+
+
+class FakeMessage:
+    def __init__(self, body, exchange="groups", routing_key="x.OUT"):
+        self.body, self.exchange, self.routing_key = body, exchange, routing_key
+        self.acked, self.nacked = False, None
+
+    async def ack(self):
+        self.acked = True
+
+    async def nack(self, requeue=True):
+        self.nacked = requeue
+
+
+def settings(tmp_path):
+    return Settings(env="alfa", hub_address="hub:9102", hub_server_name="fedhub.test",
+                    cot_ssl_port=30012, rabbit_host="rabbit", rabbit_user="ots",
+                    rabbit_password="tajne", config_dir=tmp_path / "config",
+                    tls_dir=tmp_path / "tls", users_dir=tmp_path / "users")
+
+
+def make(tmp_path):
+    connection = FakeConnection()
+
+    async def connect(**kwargs):
+        connection.kwargs = kwargs
+        return connection
+
+    sidecar = Sidecar(settings(tmp_path), Metrics(), hub_factory=FakeHub,
+                      socket_factory=FakeSocket, connect_rabbit=connect)
+    return sidecar, connection.channel_object, connection
+
+
+def snapshot(tmp_path, active=("FED-AAAA",), missing=(), tls="t1", scope=Scope(groups=("x",))):
+    entries = tuple(FederationEntry(g, g.lower(), "nts", scope) for g in (*active, *missing))
+    identities = {g: GroupIdentity(tmp_path / f"{g}.pem", tmp_path / f"{g}.key", tmp_path / "ca.pem")
+                  for g in active}
+    return Snapshot(entries, identities, tls)
+
+
+def value(sidecar, name, **labels):
+    return sidecar._metrics.registry.get_sample_value(name, labels)
+
+
+def local_body():
+    return json.dumps({"uid": "ANDROID-alfa000000000001", "cot": POSITION}).encode()
+
+
+def test_apply_starts_socket_and_configures_hub(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, missing=("FED-BBBB",)))
+        socket = sidecar.sockets["FED-AAAA"]
+        assert (socket.username, socket.port) == ("fed_FED_AAAA", 30012)
+        assert "FED-BBBB" not in sidecar.sockets
+        assert sidecar.hub.configured[-1] == (["FED-AAAA"], False)
+        assert value(sidecar, "fed_sidecar_group_ready", group="FED-AAAA") == 1
+        assert value(sidecar, "fed_sidecar_group_ready", group="FED-BBBB") == 0
+
+    asyncio.run(scenario())
+
+
+def test_rabbit_queue_has_limits_binding_and_prefetch(tmp_path):
+    async def scenario():
+        sidecar, channel, connection = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, scope=Scope(groups=("zwiad",))))
+        await sidecar.open_rabbit()
+        assert connection.kwargs == {"host": "rabbit", "login": "ots", "password": "tajne"}
+        queue = channel.queues["fed.FED-AAAA"]
+        assert queue.arguments == QUEUE_ARGUMENTS == {
+            "x-max-length": 1000, "x-overflow": "drop-head", "x-message-ttl": 600000}
+        assert queue.bindings == {("groups", "zwiad.OUT")}
+        assert channel.prefetch == 100
+        assert (channel.exchanges["groups"].type, channel.exchanges["groups"].durable) == (ExchangeType.TOPIC, True)
+        assert (channel.exchanges["dms"].type, channel.exchanges["dms"].durable) == (ExchangeType.DIRECT, True)
+
+    asyncio.run(scenario())
+
+
+def test_consumers_follow_hub_state(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        queue = channel.queues["fed.FED-AAAA"]
+        await sidecar.sync_consumers()
+        assert queue.consumer is None
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        assert queue.consumer is not None
+        assert value(sidecar, "fed_sidecar_hub_connected") == 1
+
+    asyncio.run(scenario())
+
+
+def test_removed_group_closes_socket_and_deletes_queue(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA", "FED-BBBB")))
+        await sidecar.open_rabbit()
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA",)))
+        assert channel.queues["fed.FED-BBBB"].deleted
+        assert not channel.queues["fed.FED-AAAA"].deleted
+        assert set(sidecar.sockets) == {"FED-AAAA"}
+        assert value(sidecar, "fed_sidecar_group_ready", group="FED-BBBB") is None
+        assert sidecar.hub.configured[-1] == (["FED-AAAA"], False)
+
+    asyncio.run(scenario())
+
+
+def test_certificate_change_forces_hub_reconnect(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, tls="t1"))
+        await sidecar.apply(snapshot(tmp_path, tls="t2"))
+        assert sidecar.hub.configured[-1] == (["FED-AAAA"], True)
+
+    asyncio.run(scenario())
+
+
+def test_outgoing_is_sent_and_acked(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        message = FakeMessage(local_body())
+        await sidecar.on_outgoing("FED-AAAA", message)
+        assert message.acked and len(sidecar.hub.sent) == 1
+
+    asyncio.run(scenario())
+
+
+def test_outgoing_hub_unavailable_requeues_and_pauses(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        sidecar.hub.error = HubUnavailable("restart serwera v2")
+        message = FakeMessage(local_body())
+        await sidecar.on_outgoing("FED-AAAA", message)
+        assert message.nacked is True and not message.acked
+        assert channel.queues["fed.FED-AAAA"].consumer is None
+
+    asyncio.run(scenario())
+
+
+def test_bad_outgoing_message_is_acked_and_counted(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        message = FakeMessage(b"nie json")
+        await sidecar.on_outgoing("FED-AAAA", message)
+        assert message.acked
+        assert value(sidecar, "fed_sidecar_dropped_total", group="FED-AAAA", reason="convert") == 1
+
+    asyncio.run(scenario())
+
+
+def test_incoming_position_reaches_socket_and_binds_dms_on_queue(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        await sidecar.router.handle_incoming(fig_pb2.FederatedEvent(
+            event=fig_pb2.GeoEvent(uid="R-BRAVO", type="a-f-G-U-C", coordSource="m-g",
+                                   other='<detail><contact callsign="BRAVO"/><takv/></detail>'),
+            federateGroups=["FED-AAAA"]))
+        assert len(sidecar.sockets["FED-AAAA"].submitted) == 1
+        assert {("dms", "R-BRAVO"), ("dms", "BRAVO")} <= channel.queues["fed.FED-AAAA"].bindings
+
+    asyncio.run(scenario())
+
+
+def test_queue_depth_metric(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        await sidecar.update_queue_depths()
+        assert value(sidecar, "fed_sidecar_outgoing_queue_depth", group="FED-AAAA") == 7
+
+    asyncio.run(scenario())
+
+
+ENV = {"FED_ENV_NAME": "alfa", "FED_HUB_SERVER_NAME": "fedhub.example.org",
+       "FED_OTS_COT_SSL_PORT": "30012", "OTS_RABBITMQ_SERVER_ADDRESS": "alfa-rabbitmq",
+       "OTS_RABBITMQ_USERNAME": "ots", "OTS_RABBITMQ_PASSWORD": "tajne",
+       "FED_HUB_ADDRESS": "hub.example:9102"}
+
+
+def test_settings_from_environment():
+    settings = Settings.from_env(ENV)
+    assert (settings.env, settings.hub_address, settings.cot_ssl_port) == ("alfa", "hub.example:9102", 30012)
+    assert "tajne" not in repr(settings)
+    assert Settings.from_env({**ENV, "FED_HUB_ADDRESS": "inny:9102"}).hub_address == "inny:9102"
+    assert (settings.config_dir, settings.tls_dir, settings.users_dir) == (Path("/config"), Path("/tls"), Path("/users"))
+    assert settings.ots_admin_username == "administrator"
+
+
+def test_settings_directories_and_admin_username_from_environment():
+    settings = Settings.from_env({**ENV, "FED_CONFIG_DIR": "/a", "FED_TLS_DIR": "/b",
+                                  "FED_USERS_DIR": "/c", "FED_OTS_ADMIN_USERNAME": "admin2"})
+    assert (settings.config_dir, settings.tls_dir, settings.users_dir) == (Path("/a"), Path("/b"), Path("/c"))
+    assert settings.ots_admin_username == "admin2"
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_settings_require_hub_address(value):
+    environ = {k: v for k, v in ENV.items() if k != "FED_HUB_ADDRESS"}
+    if value is not None:
+        environ["FED_HUB_ADDRESS"] = value
+    with pytest.raises(SettingsError):
+        Settings.from_env(environ)
+
+
+@pytest.mark.parametrize("broken", [{"FED_ENV_NAME": ""}, {"FED_OTS_COT_SSL_PORT": "abc"}])
+def test_settings_errors(broken):
+    with pytest.raises(SettingsError):
+        Settings.from_env({**ENV, **broken})
+
+
+def test_run_wires_config_hub_ots_socket_and_queue(tmp_path):
+    """Calosc bez klastra: prawdziwy HubLink i TechSocket, atrapy huba, OTS i RabbitMQ."""
+    async def scenario():
+        material = hub_material()
+        server, hub_port, hub = await start_fake_hub(material)
+        ots_port = free_port()
+        ots = FakeOts(ots_material("fed_FED_AAAA"))
+        await ots.start(ots_port)
+        write_sidecar_tls(tmp_path / "tls", material)
+        write_identity(tmp_path / "users", ots_material("fed_FED_AAAA"), "FED-AAAA")
+        (tmp_path / "config").mkdir()
+        (tmp_path / "config" / "federations.json").write_text(json.dumps(
+            {"version": 1, "federations": [{"group": "FED-AAAA", "federation": "fed-aaaa", "partner": "nts",
+                                          "scope": {"all": True}}]}))
+        connection = FakeConnection()
+
+        async def connect(**kwargs):
+            return connection
+
+        settings = Settings(env="alfa", hub_address=f"127.0.0.1:{hub_port}",
+                            hub_server_name=HUB_NAME, cot_ssl_port=ots_port, rabbit_host="rabbit",
+                            rabbit_user="ots", rabbit_password="x", config_dir=tmp_path / "config",
+                            tls_dir=tmp_path / "tls", users_dir=tmp_path / "users", poll_seconds=0.2)
+        metrics = Metrics()
+        # flush_hold=0: tu sprawdzamy okablowanie, wstrzymanie po polaczeniu ma osobne testy
+        sidecar = Sidecar(settings, metrics, connect_rabbit=connect, flush_hold=0)
+        stop = asyncio.Event()
+        task = asyncio.create_task(sidecar.run(stop))
+        try:
+            await wait_until(lambda: sidecar.hub.connected, timeout=15)
+            await wait_until(lambda: ots.connections and ots.events(), timeout=15)
+            assert ots.events()[0].get("uid") == "fed_FED_AAAA"
+            queue = connection.channel_object.queues["fed.FED-AAAA"]
+            await wait_until(lambda: queue.consumer is not None)
+            message = FakeMessage(local_body())
+            await queue.consumer(message)
+            assert message.acked
+            await wait_until(lambda: len(hub.received) == 1)
+            await hub.to_client.put(fig_pb2.FederatedEvent(
+                event=fig_pb2.GeoEvent(uid="R-BRAVO", type="a-f-G-U-C", coordSource="m-g",
+                                       other='<detail><contact callsign="BRAVO"/><takv/></detail>'),
+                federateGroups=["FED-AAAA"]))
+            await wait_until(lambda: any(e.get("uid") == "R-BRAVO" for e in ots.events()))
+            assert metrics.registry.get_sample_value("fed_sidecar_hub_connected") == 1
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 10)
+            await server.stop(0)
+            await ots.stop()
+
+    asyncio.run(scenario())
+
+
+def test_main_waits_idle_on_bad_settings_instead_of_exiting():
+    async def scenario():
+        stop = asyncio.Event()
+        task = asyncio.create_task(sidecar_main.run({}, stop, metrics_port=0))
+        await asyncio.sleep(0.2)
+        assert not task.done()
+        stop.set()
+        await asyncio.wait_for(task, 2)
+
+    asyncio.run(scenario())
+
+
+def test_hub_unavailable_holds_consumer_until_hub_reconnects(tmp_path):
+    """Limit czasu wysylki przy hubie 'polaczonym' nie moze krecic kolejka w kolko."""
+    async def scenario():
+        sidecar, channel, clock = make_with_clock(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        sidecar.hub.error = HubUnavailable("hub nie przyjal zdarzenia w limicie czasu")
+        await sidecar.on_outgoing("FED-AAAA", FakeMessage(local_body()))
+        queue = channel.queues["fed.FED-AAAA"]
+        await sidecar.sync_consumers()
+        assert queue.consumer is None
+        sidecar.hub.error = None
+        sidecar._on_hub_state(True)
+        # ponowne polaczenie zastepuje wstrzymanie po HubUnavailable wstrzymaniem FLUSH_HOLD_S
+        clock.now += 30.1
+        await sidecar.sync_consumers()
+        assert queue.consumer is not None
+
+    asyncio.run(scenario())
+
+
+def test_configured_group_without_identity_keeps_metric_label(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, missing=("FED-BBBB",)))
+        sidecar._metrics.drop("FED-BBBB", "group")
+        assert value(sidecar, "fed_sidecar_dropped_total", group="FED-BBBB", reason="group") == 1
+
+    asyncio.run(scenario())
+
+
+def test_queue_is_deleted_through_robust_channel(tmp_path):
+    """Queue.delete omija RobustChannel.queue_delete, a wtedy po reconnect kolejka wraca."""
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA", "FED-BBBB")))
+        await sidecar.open_rabbit()
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA",)))
+        assert channel.deleted == ["fed.FED-BBBB"]
+
+    asyncio.run(scenario())
+
+
+def test_group_without_identity_keeps_queue_and_zeroes_depth(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA", "FED-BBBB")))
+        await sidecar.open_rabbit()
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        await sidecar.update_queue_depths()
+        assert value(sidecar, "fed_sidecar_outgoing_queue_depth", group="FED-BBBB") == 7
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA",), missing=("FED-BBBB",)))
+        queue = channel.queues["fed.FED-BBBB"]
+        assert not queue.deleted and channel.deleted == []
+        assert queue.consumer is None
+        assert "FED-BBBB" not in sidecar.pipes and "FED-BBBB" not in sidecar.sockets
+        assert value(sidecar, "fed_sidecar_outgoing_queue_depth", group="FED-BBBB") == 0
+        assert value(sidecar, "fed_sidecar_group_ready", group="FED-BBBB") == 0
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA",)))
+        assert channel.deleted == ["fed.FED-BBBB"]
+        assert value(sidecar, "fed_sidecar_outgoing_queue_depth", group="FED-BBBB") is None
+        assert value(sidecar, "fed_sidecar_group_ready", group="FED-BBBB") is None
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_pipe_opening_opens_each_queue_once(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await asyncio.gather(sidecar.open_rabbit(), sidecar.tick(), sidecar.tick())
+        assert channel.declared.count("fed.FED-AAAA") == 1
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        sidecar.hub.connected = False
+        await sidecar.sync_consumers()
+        assert channel.queues["fed.FED-AAAA"].consumer is None
+
+    asyncio.run(scenario())
+
+
+def test_pause_during_resume_takes_effect(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        pipe = sidecar.pipes["FED-AAAA"]
+        await asyncio.gather(pipe.resume(), pipe.pause())
+        assert not pipe.consuming
+        assert channel.queues["fed.FED-AAAA"].consumer is None
+
+    asyncio.run(scenario())
+
+
+def test_sync_consumers_does_not_resume_pipe_closed_meanwhile(tmp_path):
+    """apply zamyka rure grupy, gdy sync_consumers czeka na resume poprzedniej."""
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA", "FED-BBBB")))
+        await sidecar.open_rabbit()
+        sidecar.hub.connected = True
+        queue_a = channel.queues["fed.FED-AAAA"]
+        gate = asyncio.Event()
+        plain_consume = queue_a.consume
+
+        async def gated_consume(callback):
+            await gate.wait()
+            return await plain_consume(callback)
+
+        queue_a.consume = gated_consume
+        sync = asyncio.create_task(sidecar.sync_consumers())
+        await asyncio.sleep(0)  # sync_consumers czeka w resume() grupy FED-AAAA
+        await sidecar.apply(snapshot(tmp_path, active=("FED-AAAA",), missing=("FED-BBBB",)))
+        gate.set()
+        await sync
+        assert queue_a.consumer is not None
+        assert channel.queues["fed.FED-BBBB"].consumer is None
+
+    asyncio.run(scenario())
+
+
+def test_closed_pipe_never_resumes(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        pipe = sidecar.pipes["FED-AAAA"]
+        await pipe.close(delete=False)
+        await pipe.resume()
+        assert not pipe.consuming and channel.queues["fed.FED-AAAA"].consumer is None
+
+    asyncio.run(scenario())
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def make_with_clock(tmp_path):
+    clock = FakeClock()
+    connection = FakeConnection()
+
+    async def connect(**kwargs):
+        return connection
+
+    sidecar = Sidecar(settings(tmp_path), Metrics(), hub_factory=FakeHub,
+                      socket_factory=FakeSocket, connect_rabbit=connect, clock=clock)
+    return sidecar, connection.channel_object, clock
+
+
+def test_flush_hold_keeps_consumer_paused_after_hub_connect(tmp_path):
+    """Po polaczeniu z hubem kolejka czeka FLUSH_HOLD_S, az partner tez wroci do huba."""
+    from ots_federation_daemon.sidecar import FLUSH_HOLD_S
+    assert FLUSH_HOLD_S == 30.0
+
+    async def scenario():
+        sidecar, channel, clock = make_with_clock(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        queue = channel.queues["fed.FED-AAAA"]
+        sidecar.hub.connected = True
+        sidecar._on_hub_state(True)
+        await sidecar.sync_consumers()
+        assert queue.consumer is None
+        clock.now += 29.9
+        await sidecar.sync_consumers()
+        assert queue.consumer is None
+        clock.now += 0.2
+        await sidecar.sync_consumers()
+        assert queue.consumer is not None
+
+    asyncio.run(scenario())
+
+
+def test_disconnect_during_flush_hold_restarts_it(tmp_path):
+    async def scenario():
+        sidecar, channel, clock = make_with_clock(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        queue = channel.queues["fed.FED-AAAA"]
+        sidecar.hub.connected = True
+        sidecar._on_hub_state(True)
+        clock.now += 15
+        sidecar.hub.connected = False
+        sidecar._on_hub_state(False)
+        await sidecar.sync_consumers()
+        assert queue.consumer is None
+        clock.now += 3
+        sidecar.hub.connected = True
+        sidecar._on_hub_state(True)
+        clock.now += 20  # 38 s od pierwszego polaczenia, 20 s od ponownego
+        await sidecar.sync_consumers()
+        assert queue.consumer is None
+        clock.now += 10.1
+        await sidecar.sync_consumers()
+        assert queue.consumer is not None
+
+    asyncio.run(scenario())
+
+
+def test_membership_is_learned_from_groups_exchange_not_from_dms(tmp_path):
+    # R9: wymiana, z ktorej przyszla wiadomosc (message.exchange), decyduje o czlonkostwie.
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, scope=Scope(all=True)))
+        await sidecar.router.handle_incoming(fig_pb2.FederatedEvent(
+            event=fig_pb2.GeoEvent(uid="R-BRAVO", type="a-f-G-U-C", coordSource="m-g",
+                                   other='<detail><contact callsign="BRAVO"/><takv/></detail>'),
+            federateGroups=["FED-AAAA"]))
+        directed = json.dumps({"uid": "ANDROID-alfa000000000001", "cot": POSITION.replace(
+            "<detail>", '<detail><marti><dest callsign="BRAVO"/></marti>', 1)}).encode()
+        await sidecar.on_outgoing("FED-AAAA", FakeMessage(directed, exchange="dms"))
+        assert sidecar.hub.sent == []
+        assert value(sidecar, "fed_sidecar_dropped_total", group="FED-AAAA", reason="membership") == 1
+        await sidecar.on_outgoing("FED-AAAA", FakeMessage(local_body(), exchange="groups"))
+        await sidecar.on_outgoing("FED-AAAA", FakeMessage(directed, exchange="dms"))
+        assert len(sidecar.hub.sent) == 2
+
+    asyncio.run(scenario())
+
+
+# --- podprojekt 6, etap 1: misje ---
+
+def federations_json(tmp_path, *entries):
+    (tmp_path / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config" / "federations.json").write_text(json.dumps({"version": 1, "federations": [
+        {"group": g, "federation": g.lower(), "partner": "nts", **({"scope": {"all": True}} if m else {})}
+        for g, m in entries]}))
+
+
+async def _ready(connection):
+    return connection
+
+
+def mission_sidecar(tmp_path, connection=None, **kwargs):
+    connection = connection or FakeConnection()
+    return Sidecar(settings(tmp_path), Metrics(), hub_factory=FakeHub, socket_factory=FakeSocket,
+                   connect_rabbit=lambda **kw: _ready(connection), **kwargs), connection
+
+
+def test_settings_read_mission_options_with_defaults():
+    s = Settings.from_env(ENV)
+    assert (s.ots_admin_password, s.marti_port, s.ots_api_port) == (None, 8443, 8081)
+    s = Settings.from_env({**ENV, "FED_OTS_ADMIN_PASSWORD": "haslo-admina", "FED_OTS_MARTI_PORT": "9443",
+                           "FED_OTS_API_PORT": "9081"})
+    assert (s.ots_admin_password, s.marti_port, s.ots_api_port) == ("haslo-admina", 9443, 9081)
+    assert "haslo-admina" not in repr(s)
+    for name in ("FED_OTS_MARTI_PORT", "FED_OTS_API_PORT"):
+        with pytest.raises(SettingsError):
+            Settings.from_env({**ENV, name: "abc"})
+
+
+def test_missing_admin_password_is_warned_and_password_never_logged(tmp_path, caplog):
+    caplog.set_level("DEBUG")
+    mission_sidecar(tmp_path)
+    assert "FED_OTS_ADMIN_PASSWORD" in caplog.text
+    caplog.clear()
+    from dataclasses import replace
+    Sidecar(replace(settings(tmp_path), ots_admin_password="haslo-admina"), Metrics(),
+            hub_factory=FakeHub, socket_factory=FakeSocket)
+    assert "FED_OTS_ADMIN_PASSWORD" not in caplog.text and "haslo-admina" not in caplog.text
+
+
+def test_bridge_knows_groups_without_missions_flag(tmp_path):
+    """Misja z tworca fed_ grupy z federations.json (nawet bez zakresu misji) to inna federacja, spoza listy - sierota."""
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True), ("FED-BBBB", False))
+        material = ots_material()
+        write_identity(tmp_path / "users", material, "FED-AAAA")
+        write_identity(tmp_path / "users", material, "FED-BBBB")
+        sidecar, _ = mission_sidecar(tmp_path)
+        await sidecar.open_rabbit()
+        await sidecar.tick()
+        assert not sidecar.bridge._is_orphan({"creatorUid": "fed_FED_BBBB"})
+        assert sidecar.bridge._is_foreign("FED-AAAA", {"creatorUid": "fed_FED_BBBB"})
+        assert sidecar.bridge._is_orphan({"creatorUid": "fed_FED_ZZZZ"})
+
+    asyncio.run(scenario())
+
+
+def test_mission_queue_opens_only_for_groups_with_missions_flag(tmp_path):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True), ("FED-BBBB", False))
+        material = ots_material()
+        write_identity(tmp_path / "users", material, "FED-AAAA")
+        write_identity(tmp_path / "users", material, "FED-BBBB")
+        sidecar, connection = mission_sidecar(tmp_path)
+        await sidecar.open_rabbit()
+        await sidecar.tick()
+        channel = connection.channel_object
+        assert "fed.FED-AAAA.missions" in channel.queues and "fed.FED-BBBB.missions" not in channel.queues
+        assert channel.queues["fed.FED-AAAA.missions"].bindings == {("missions", "missions.#"), ("missions", "missions")}
+        assert set(sidecar.mission_pipes) == {"FED-AAAA"}
+        assert sidecar.router.active_groups == {"FED-AAAA", "FED-BBBB"}
+        assert sidecar.bridge.enabled_groups == {"FED-AAAA"}
+        # mission pipe idzie za stanem huba jak kolejka grupy
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        assert sidecar.mission_pipes["FED-AAAA"].consuming
+        sidecar.hub.connected = False
+        await sidecar.sync_consumers()
+        assert not sidecar.mission_pipes["FED-AAAA"].consuming
+        # glebokosc mierzymy tylko dla kolejek grup
+        await sidecar.update_queue_depths()
+        assert value(sidecar, "fed_sidecar_outgoing_queue_depth", group="FED-AAAA") == 7
+
+    asyncio.run(scenario())
+
+
+def test_failed_mission_queue_open_is_retried_on_next_tick(tmp_path, caplog):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True))
+        write_identity(tmp_path / "users", ots_material(), "FED-AAAA")
+        sidecar, connection = mission_sidecar(tmp_path)
+        channel = connection.channel_object
+        original = channel.declare_queue
+
+        async def failing(name, **kwargs):
+            if name.endswith(".missions"):
+                raise RuntimeError("kanal zamkniety")
+            return await original(name, **kwargs)
+
+        channel.declare_queue = failing
+        await sidecar.open_rabbit()
+        await sidecar.tick()
+        assert sidecar.mission_pipes == {} and "fed.FED-AAAA" in channel.queues
+        assert "Nie moge zalozyc kolejki misji grupy FED-AAAA" in caplog.text
+        channel.declare_queue = original
+        await sidecar.tick()
+        assert set(sidecar.mission_pipes) == {"FED-AAAA"}
+
+    asyncio.run(scenario())
+
+
+def test_turning_missions_off_drops_queue_and_state(tmp_path):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True), ("FED-BBBB", True))
+        material = ots_material()
+        write_identity(tmp_path / "users", material, "FED-AAAA")
+        write_identity(tmp_path / "users", material, "FED-BBBB")
+        sidecar, connection = mission_sidecar(tmp_path)
+        await sidecar.open_rabbit()
+        await sidecar.tick()
+        assert set(sidecar.mission_pipes) == {"FED-AAAA", "FED-BBBB"}
+        sidecar.bridge._groups["FED-AAAA"].records["op-1"] = MissionRecord(
+            "op-1", "g", "A", "public", "", "token-1", False)
+        configured_before = len(sidecar.hub.configured)
+        federations_json(tmp_path, ("FED-AAAA", False), ("FED-BBBB", True))
+        await sidecar.tick()
+        assert set(sidecar.mission_pipes) == {"FED-BBBB"}
+        assert connection.channel_object.deleted == ["fed.FED-AAAA.missions"]
+        # kolejka etapu A zostaje, grupa dalej aktywna
+        assert not connection.channel_object.queues["fed.FED-AAAA"].deleted
+        assert sidecar.router.active_groups == {"FED-AAAA", "FED-BBBB"}
+        assert sidecar.bridge.enabled_groups == {"FED-BBBB"}
+        assert sidecar.bridge.known("FED-AAAA") == set()
+        # strumienie ROL zostaja otwarte: hub bez ponownego polaczenia, z obiema grupami
+        assert all(entry == (["FED-AAAA", "FED-BBBB"], False)
+                   for entry in sidecar.hub.configured[configured_before:])
+        on_rol = sidecar.hub.kwargs["on_rol"]
+        await on_rol(fig_pb2.ROL(program='delete mission\n{"name":"op-1"};', federateGroups=["FED-AAAA"]))
+        assert value(sidecar, "fed_sidecar_dropped_total", group="FED-AAAA", reason="missions_off") == 1
+        # ponowne wlaczenie zaczyna od czystej pamieci (bez tokenow)
+        federations_json(tmp_path, ("FED-AAAA", True), ("FED-BBBB", True))
+        await sidecar.tick()
+        assert set(sidecar.mission_pipes) == {"FED-AAAA", "FED-BBBB"}
+        assert sidecar.bridge.known("FED-AAAA") == set()
+
+    asyncio.run(scenario())
+
+
+def test_group_losing_identity_drops_mission_queue(tmp_path):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True))
+        write_identity(tmp_path / "users", ots_material(), "FED-AAAA")
+        sidecar, connection = mission_sidecar(tmp_path)
+        await sidecar.open_rabbit()
+        await sidecar.tick()
+        (tmp_path / "users" / "FED-AAAA.pem").unlink()
+        await sidecar.tick()
+        assert sidecar.mission_pipes == {} and sidecar.bridge.enabled_groups == set()
+        assert connection.channel_object.deleted == ["fed.FED-AAAA.missions"]
+
+    asyncio.run(scenario())
+
+
+def test_mission_message_goes_through_router_and_hub_unavailable_requeues(tmp_path):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True))
+        write_identity(tmp_path / "users", ots_material(), "FED-AAAA")
+        sidecar, _ = mission_sidecar(tmp_path)
+        await sidecar.open_rabbit()
+        await sidecar.tick()
+        sidecar.bridge._groups["FED-AAAA"].records["op-1"] = MissionRecord(
+            "op-1", "g", "A", "public", "", None, False)
+        body = json.dumps({"uid": "ANDROID-1", "cot": mission_object().decode()}).encode()
+        ok = FakeMessage(body, exchange="missions")
+        await sidecar.on_mission_message("FED-AAAA", ok)
+        assert ok.acked and list(sidecar.hub.sent[-1].event.missionNames) == ["op-1"]
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        assert sidecar.mission_pipes["FED-AAAA"].consuming
+        sidecar.hub.error = HubUnavailable("brak huba")
+        message = FakeMessage(body, exchange="missions")
+        await sidecar.on_mission_message("FED-AAAA", message)
+        assert message.nacked is True and not message.acked
+        assert not sidecar.mission_pipes["FED-AAAA"].consuming
+        broken = FakeMessage(b"nie json", exchange="missions")
+        await sidecar.on_mission_message("FED-AAAA", broken)
+        assert broken.acked
+
+    asyncio.run(scenario())
+
+
+def test_rol_from_hub_reaches_bridge(tmp_path):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True))
+        write_identity(tmp_path / "users", ots_material(), "FED-AAAA")
+        sidecar, _ = mission_sidecar(tmp_path)
+        await sidecar.tick()
+        seen = []
+
+        async def spy(program):
+            seen.append(program)
+            return None
+
+        sidecar.bridge.handle_rol = spy
+        on_rol = sidecar.hub.kwargs["on_rol"]
+        await on_rol(fig_pb2.ROL(program="delete mission\n{\"name\":\"x\"};", federateGroups=["FED-AAAA"]))
+        assert len(seen) == 1
+
+    asyncio.run(scenario())
+
+
+def test_rol_handler_error_never_escapes(tmp_path, caplog):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True))
+        write_identity(tmp_path / "users", ots_material(), "FED-AAAA")
+        sidecar, _ = mission_sidecar(tmp_path)
+        await sidecar.tick()
+
+        async def broken(program):
+            raise RuntimeError("blad mostu")
+
+        sidecar.bridge.handle_rol = broken
+        await sidecar.hub.kwargs["on_rol"](fig_pb2.ROL(program="x", federateGroups=["FED-AAAA"]))
+        assert value(sidecar, "fed_sidecar_dropped_total", group="-", reason="internal") == 1
+        assert "blad mostu" in caplog.text
+
+    asyncio.run(scenario())
+
+
+def test_refresh_runs_every_refresh_interval(tmp_path):
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True))
+        write_identity(tmp_path / "users", ots_material(), "FED-AAAA")
+        now = {"t": 0.0}
+        sidecar, _ = mission_sidecar(tmp_path, clock=lambda: now["t"])
+        calls = []
+
+        async def refresh():
+            calls.append(now["t"])
+
+        sidecar.bridge.refresh = refresh
+        # bez grup z misjami nie ma czego odswiezac
+        await sidecar.refresh_missions()
+        assert calls == []
+        await sidecar.tick()
+        await sidecar.refresh_missions()
+        await sidecar.refresh_missions()
+        now["t"] = 29.0
+        await sidecar.refresh_missions()
+        now["t"] = 31.0
+        await sidecar.refresh_missions()
+        assert calls == [0.0, 31.0]
+
+    asyncio.run(scenario())
+
+
+def test_refresh_loop_survives_errors_and_shutdown_leaves_no_tasks(tmp_path, monkeypatch, caplog):
+    from ots_federation_daemon import sidecar as sidecar_module
+    monkeypatch.setattr(sidecar_module, "REFRESH_S", 0.0)
+
+    async def scenario():
+        federations_json(tmp_path, ("FED-AAAA", True))
+        write_identity(tmp_path / "users", ots_material(), "FED-AAAA")
+        from dataclasses import replace
+        connection = FakeConnection()
+        sidecar = Sidecar(replace(settings(tmp_path), poll_seconds=0.02), Metrics(), hub_factory=FakeHub,
+                          socket_factory=FakeSocket, connect_rabbit=lambda **kw: _ready(connection))
+        calls = []
+
+        async def refresh():
+            calls.append(1)
+            raise RuntimeError("lista misji padla")
+
+        closed = []
+        original_close = sidecar.bridge.close
+
+        async def close():
+            closed.append(set(sidecar.mission_pipes))
+            await original_close()
+
+        sidecar.bridge.refresh = refresh
+        sidecar.bridge.close = close
+        stop = asyncio.Event()
+        task = asyncio.create_task(sidecar.run(stop))
+        await wait_until(lambda: len(calls) >= 3, timeout=5)
+        queue = connection.channel_object.queues["fed.FED-AAAA.missions"]
+        stop.set()
+        await asyncio.wait_for(task, 5)
+        assert not task.exception()
+        # przy zamykaniu kolejka misji zostaje (bez delete), most zamkniety po rurach
+        # drugi close po zamknieciu huba (ROL z ostatniej chwili)
+        assert not queue.deleted and closed and all(pipes == set() for pipes in closed)
+        others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        assert others == []
+
+    asyncio.run(scenario())
+    assert "Odswiezenie listy misji nie powiodlo sie" in caplog.text
+
+
+def test_settings_default_to_loopback_and_read_ots_hosts():
+    s = Settings.from_env(ENV)
+    assert (s.ots_cot_host, s.ots_marti_host, s.ots_api_host) == ("127.0.0.1",) * 3
+    s = Settings.from_env({**ENV, "FED_OTS_COT_SSL_HOST": "ots-eud-ssl", "FED_OTS_MARTI_HOST": " panel ",
+                           "FED_OTS_API_HOST": "ots"})
+    assert (s.ots_cot_host, s.ots_marti_host, s.ots_api_host) == ("ots-eud-ssl", "panel", "ots")
+
+
+def test_tech_socket_gets_host_only_outside_the_pod(tmp_path):
+    from dataclasses import replace
+    calls = []
+
+    class RecordingSocket(FakeSocket):
+        def __init__(self, *args, **kwargs):
+            calls.append(dict(kwargs))
+            kwargs.pop("host", None)
+            super().__init__(*args, **kwargs)
+
+    async def scenario(cfg):
+        sidecar = Sidecar(cfg, Metrics(), hub_factory=FakeHub, socket_factory=RecordingSocket)
+        sidecar._start_socket("FED-7K2Q", None)
+        for _, task in sidecar._socket_entries.values():
+            task.cancel()
+
+    asyncio.run(scenario(settings(tmp_path)))
+    asyncio.run(scenario(replace(settings(tmp_path), ots_cot_host="ots-eud-ssl")))
+    assert "host" not in calls[0] and calls[1]["host"] == "ots-eud-ssl"
+
+
+def test_new_snapshot_rebinds_scope_without_restart(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, scope=Scope()))
+        await sidecar.open_rabbit()
+        queue = channel.queues["fed.FED-AAAA"]
+        assert queue.bindings == set()  # nowa federacja nic nie wysyla
+        await sidecar.apply(snapshot(tmp_path, scope=Scope(groups=("a", "b"))))
+        assert queue.bindings == {("groups", "a.OUT"), ("groups", "b.OUT")}
+        await sidecar.apply(snapshot(tmp_path, scope=Scope(all=True)))
+        assert queue.bindings == {("groups", "#.OUT")}
+        assert channel.deleted == [] and not queue.deleted
+
+    asyncio.run(scenario())
+
+
+def test_failed_scope_change_is_retried_by_tick(tmp_path):
+    async def scenario():
+        sidecar, channel, _ = make(tmp_path)
+        await sidecar.apply(snapshot(tmp_path, scope=Scope(all=True)))
+        await sidecar.open_rabbit()
+        queue = channel.queues["fed.FED-AAAA"]
+        real, fail = queue.unbind, [True]
+
+        async def flaky(exchange, routing_key=None):
+            if fail:
+                fail.pop()
+                raise RuntimeError("rabbit down")
+            await real(exchange, routing_key=routing_key)
+
+        queue.unbind = flaky
+        await sidecar.apply(snapshot(tmp_path, scope=Scope(groups=("a",))))
+        assert ("groups", "#.OUT") in queue.bindings
+        sidecar._watcher.poll = lambda: None  # konfiguracja bez zmian
+        await sidecar.tick()
+        assert queue.bindings == {("groups", "a.OUT")}
+
+    asyncio.run(scenario())
+
+
+def test_admin_password_from_file(tmp_path):
+    secret = tmp_path / "daemon-admin.secret"
+    secret.write_text("  tajne\n")
+    env = {**ENV, "FED_OTS_ADMIN_PASSWORD_FILE": str(secret)}
+    assert Settings.from_env(env).ots_admin_password == "tajne"
+    assert Settings.from_env({**env, "FED_OTS_ADMIN_PASSWORD": "wprost"}).ots_admin_password == "wprost"
+    secret.write_text("\n")
+    with pytest.raises(SettingsError):
+        Settings.from_env(env)
+    with pytest.raises(SettingsError):
+        Settings.from_env({**ENV, "FED_OTS_ADMIN_PASSWORD_FILE": str(tmp_path / "brak")})
+
+
+def test_run_retries_settings_until_password_file_appears(tmp_path):
+    from ots_federation_daemon import main as daemon_main
+
+    secret = tmp_path / "secret"
+    env = {**ENV, "FED_OTS_ADMIN_PASSWORD_FILE": str(secret)}
+    started = []
+
+    class FakeSidecar:
+        def __init__(self, settings, metrics):
+            started.append(settings)
+
+        def status(self):
+            return {}
+
+        async def run(self, stop):
+            return
+
+    async def create_file_later():
+        await asyncio.sleep(0.05)
+        secret.write_text("pw\n")
+
+    async def scenario():
+        task = asyncio.create_task(create_file_later())
+        await asyncio.wait_for(daemon_main.run({**env, "FED_DIAG_PORT": "0"}, metrics_port=0,
+                                               sidecar_factory=FakeSidecar, settings_retry_seconds=0.01), 5)
+        await task
+
+    asyncio.run(scenario())
+    assert started and started[0].ots_admin_password == "pw"

@@ -1,0 +1,8 @@
+<event version="2.0" uid="ANDROID-alfa000000000001-9-1-1" type="b-a-o-tbl" how="h-e" time="2026-09-30T10:07:00.000Z" start="2026-09-30T10:07:00.000Z" stale="2026-10-01T10:07:00.000Z">
+  <point lat="51.107883" lon="17.038538" hae="152.3" ce="9.9" le="9999999.0"/>
+  <detail>
+    <link uid="ANDROID-alfa000000000001" type="a-f-G-U-C" relation="p-p"/>
+    <contact callsign="ALFA-Alert"/>
+    <emergency type="911 Alert">ALFA</emergency>
+  </detail>
+</event>

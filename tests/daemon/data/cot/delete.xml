@@ -1,0 +1,7 @@
+<event version="2.0" uid="0a6f5c1e-8d2b-4b7a-a1c3-9e8f7d6c5b4a" type="t-x-d-d" how="h-g-i-g-o" time="2026-09-30T10:08:00.000Z" start="2026-09-30T10:08:00.000Z" stale="2026-09-30T10:08:20.000Z">
+  <point lat="0.0" lon="0.0" hae="0.0" ce="9999999.0" le="9999999.0"/>
+  <detail>
+    <link uid="8f0c1d52-6b1e-4d7a-9c55-3e2f1a0b9d11" relation="none" type="none"/>
+    <__forcedelete/>
+  </detail>
+</event>

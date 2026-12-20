@@ -1,0 +1,12 @@
+sendTime: 1790762700000
+startTime: 1790762700000
+staleTime: 1790849100000
+lat: 51.107883
+lon: 17.038538
+hae: 9999999.0
+ce: 9999999.0
+le: 9999999.0
+uid: "GeoChat.ANDROID-alfa000000000001.All Chat Rooms.3b1d"
+type: "b-t-f"
+coordSource: "h-g-i-g-o"
+other: "<detail>\n    <__chat parent=\"RootContactGroup\" groupOwner=\"false\" messageId=\"3b1d\" chatroom=\"All Chat Rooms\" id=\"All Chat Rooms\" senderCallsign=\"ALFA\">\n      <chatgrp id=\"All Chat Rooms\" uid0=\"ANDROID-alfa000000000001\" uid1=\"All Chat Rooms\"/>\n    </__chat>\n    <link uid=\"ANDROID-alfa000000000001\" type=\"a-f-G-U-C\" relation=\"p-p\"/>\n    <__serverdestination destinations=\"192.0.2.50:4242:tcp:ANDROID-alfa000000000001\"/>\n    <remarks source=\"BAO.F.ATAK.ANDROID-alfa000000000001\" time=\"2026-09-30T10:05:00.000Z\">zbiorka za piec minut</remarks>\n  </detail>"

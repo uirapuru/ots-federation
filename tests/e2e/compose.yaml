@@ -1,0 +1,67 @@
+# Próba całości: jeden plik na dwie instancje OTS 1.8.3 z wtyczką ots-federation.
+# run.sh uruchamia go dwa razy: COMPOSE_PROJECT_NAME=ofe2e-a|ofe2e-b, PORT_BASE=380|480,
+# E2E_DATA=<katalog danych strony>. Kontenery ots są też w sieci klastra k3d z hubem (E2E_K3D_NETWORK).
+x-ots: &ots
+  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.1.0}"
+  env_file: ots.env
+  volumes:
+    - "${E2E_DATA:?}:/app/ots:rw"
+  tty: true
+services:
+  ots:
+    <<: *ots
+    hostname: opentakserver
+    environment:
+      OTS_FEDERATION_DAEMON_MODE: subprocess
+      OTS_FEDERATION_COT_HOST: eud_ssl
+    ports: ["127.0.0.1:${PORT_BASE:?}81:8081"]
+    networks:
+      default: {aliases: [opentakserver]}
+      k3d: {}
+    depends_on:
+      rabbitmq: {condition: service_healthy}
+      ots-db: {condition: service_healthy}
+    healthcheck:
+      test: curl --fail http://localhost:8081/api/health || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+  cot_parser:
+    <<: *ots
+    entrypoint: []
+    command: python3 /app/venv/bin/cot_parser
+    healthcheck: {disable: true}
+    depends_on: {ots: {condition: service_healthy}}
+  eud_ssl:
+    <<: *ots
+    entrypoint: []
+    command: python3 /app/venv/bin/eud_handler --ssl
+    healthcheck: {disable: true}
+    ports: ["127.0.0.1:${PORT_BASE:?}89:8089"]
+    depends_on: {ots: {condition: service_healthy}}
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    volumes:
+      - "./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro"
+      - "./rabbitmq/99-opentakserver.conf:/etc/rabbitmq/conf.d/99-opentakserver.conf:ro"
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 5s
+      timeout: 30s
+      retries: 30
+  ots-db:
+    image: postgis/postgis:18-3.6
+    env_file: ots.env
+    volumes: ["ots-db:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+volumes:
+  ots-db: {}
+networks:
+  k3d:
+    external: true
+    name: "${E2E_K3D_NETWORK:-k3d-fedhub}"

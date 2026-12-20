@@ -1,0 +1,62 @@
+[project]
+name = "ots-federation"
+version = "0.1.0"
+description = "Federation of OpenTAKServer instances: plugin and standalone daemon"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Grzegorz Kaszuba" }]
+keywords = ["opentakserver", "tak", "atak", "federation", "cot"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Plugins",
+  "Framework :: Flask",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Communications",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/uirapuru/ots-federation"
+Source = "https://github.com/uirapuru/ots-federation"
+Issues = "https://github.com/uirapuru/ots-federation/issues"
+
+[project.optional-dependencies]
+daemon = [
+  "grpcio==1.84.0",
+  "protobuf==7.36.2",
+  "aio-pika==10.1.0",
+  "aiormq==7.2.1",
+  "pamqp==4.0.1",
+  "yarl==1.25.1",
+  "multidict==6.9.1",
+  "propcache==0.5.4",
+  "lxml==6.1.3",
+  "prometheus-client==0.26.0",
+  "idna==3.20",
+  "typing_extensions==4.16.0",
+]
+dev = ["pytest>=8.0", "flask>=3.0", "cryptography>=42", "opentakserver==1.8.3"]
+
+[project.entry-points."opentakserver.plugin"]
+ots-federation = "ots_federation.plugin:FederationPlugin"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "ots_federation_daemon" = "daemon/ots_federation_daemon", "ots_federation" = "plugin/ots_federation" }
+packages = ["ots_federation_daemon", "ots_federation_daemon.proto", "ots_federation"]
+
+[tool.setuptools.package-data]
+"ots_federation" = ["templates/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

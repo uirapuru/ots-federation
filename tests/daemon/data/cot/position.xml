@@ -1,0 +1,12 @@
+<event version="2.0" uid="ANDROID-alfa000000000001" type="a-f-G-U-C" how="h-e" time="2026-09-30T10:00:00.000Z" start="2026-09-30T10:00:00.000Z" stale="2026-09-30T10:06:00.000Z">
+  <point lat="51.107883" lon="17.038538" hae="152.3" ce="9.9" le="9999999.0"/>
+  <detail>
+    <takv os="34" version="5.8.0.1 (a1b2c3d4).1759212000-CIV" device="SAMSUNG SM-G766B" platform="ATAK-CIV"/>
+    <contact endpoint="*:-1:stcp" callsign="ALFA"/>
+    <uid Droid="ALFA"/>
+    <precisionlocation altsrc="GPS" geopointsrc="GPS"/>
+    <__group role="Team Member" name="Cyan"/>
+    <status battery="87"/>
+    <track course="123.4" speed="1.2"/>
+  </detail>
+</event>

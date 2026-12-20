@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<event version="2.0" uid="d1b7e0a4-2f6c-4c1e-8b3a-5a9d7c6e4f21" type="u-d-f" how="h-e" time="2026-09-30T10:02:00Z" start="2026-09-30T10:02:00Z" stale="2026-10-01T10:02:00Z"><point lat="51.108" lon="17.035" hae="9999999.0" ce="9999999.0" le="9999999.0"/><detail>
+    <link point="51.1080,17.0350"/>
+    <link point="51.1090,17.0370"/>
+    <link point="51.1070,17.0390"/>
+    <strokeColor value="-65536"/>
+    <strokeWeight value="4.0"/>
+    <strokeStyle value="solid"/>
+    <contact callsign="Droga 1"/>
+    <remarks/>
+    <archive/>
+    <labels_on value="false"/>
+    <precisionlocation altsrc="???"/>
+  <track speed="0.0" course="0.0"/><status battery="0"/></detail></event>

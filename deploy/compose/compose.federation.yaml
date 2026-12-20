@@ -1,0 +1,77 @@
+# Federacja OTS dla oficjalnego Compose OpenTAKServer: fragment dokładany przez -f.
+#
+#   docker compose -f compose.yaml -f compose.federation.yaml up -d
+#
+# Nazwy usług (ots, ots-cot-parser, eud_ssl itd.) dopasuj do swojego compose.yaml.
+# Opis instalacji: docs/install.md.
+
+# Obraz OTS z wtyczką ots-federation (scripts/build.sh --images).
+x-federation-ots-image: &federation-ots-image
+  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.1.0}"
+
+services:
+  ots:
+    <<: *federation-ots-image
+    environment:
+      # Domyślnie demon działa w tym samym kontenerze (tryb subprocess), w osobnym venv z obrazu.
+      # Tryb external (usługa federation-daemon niżej) ustawiasz w .env:
+      #   OTS_FEDERATION_DAEMON_MODE=external
+      #   OTS_FEDERATION_DIAG_URL=http://federation-daemon:9110
+      #   OTS_FEDERATION_METRICS_URL=http://federation-daemon:9109/metrics
+      OTS_FEDERATION_DAEMON_MODE: "${OTS_FEDERATION_DAEMON_MODE:-subprocess}"
+      # Skąd wtyczka czyta diagnostykę i metryki demona.
+      OTS_FEDERATION_DIAG_URL: "${OTS_FEDERATION_DIAG_URL:-http://127.0.0.1:9110}"
+      OTS_FEDERATION_METRICS_URL: "${OTS_FEDERATION_METRICS_URL:-http://127.0.0.1:9109/metrics}"
+      # W oficjalnym Compose gniazdo CoT SSL obsługuje osobny kontener eud_handler_ssl,
+      # nie proces ots. Wpisz nazwę tej usługi (u Ciebie może być inna niż eud_ssl).
+      OTS_FEDERATION_COT_HOST: "${OTS_FEDERATION_COT_HOST:-eud_ssl}"
+    # /app/ots (CA serwera i katalog federation/) montuje już oficjalny compose.yaml
+    # w usługach ots i eud_ssl, więc tu go nie dublujemy.
+
+  # Pozostałe usługi OTS muszą używać tego samego obrazu z wtyczką.
+  ots-cot-parser:
+    <<: *federation-ots-image
+  eud_ssl:
+    <<: *federation-ots-image
+  eud_tcp:
+    <<: *federation-ots-image
+
+  # Opcjonalnie: osobny demon (tryb external) zamiast demona w kontenerze ots.
+  # Wtedy ustaw w .env trzy zmienne usługi ots z komentarza wyżej i zmienne demona
+  # (opis w docs/install.md). Uruchomienie: --profile external.
+  federation-daemon:
+    image: "${OTS_FEDERATION_DAEMON_IMAGE:-ots-federation/daemon:0.1.0}"
+    profiles: ["external"]
+    restart: unless-stopped
+    environment:
+      # Diagnostyka i metryki słuchają na wszystkich adresach kontenera, bo czyta je
+      # kontener ots. Nie wystawiaj portów 9109 i 9110 na zewnątrz (brak sekcji ports).
+      FED_DIAG_HOST: 0.0.0.0
+      FED_ENV_NAME: "${OTS_FEDERATION_ENV_NAME:?Ustaw OTS_FEDERATION_ENV_NAME}"
+      FED_HUB_ADDRESS: "${OTS_FEDERATION_HUB_ADDRESS:?Ustaw OTS_FEDERATION_HUB_ADDRESS}"
+      FED_HUB_SERVER_NAME: "${OTS_FEDERATION_HUB_SERVER_NAME:?Ustaw OTS_FEDERATION_HUB_SERVER_NAME}"
+      FED_OTS_COT_SSL_PORT: "${OTS_SSL_STREAMING_PORT:-8089}"
+      FED_OTS_COT_SSL_HOST: "${OTS_FEDERATION_COT_HOST:-eud_ssl}"
+      FED_OTS_MARTI_HOST: ots
+      FED_OTS_API_HOST: ots
+      FED_CONFIG_DIR: /app/ots/federation/daemon
+      FED_TLS_DIR: /app/ots/federation/daemon/tls
+      FED_USERS_DIR: /app/ots/federation/daemon/users
+      # Konto techniczne zakłada wtyczka; hasło leży w pliku na wspólnym wolumenie.
+      FED_OTS_ADMIN_USERNAME: fed_daemon
+      FED_OTS_ADMIN_PASSWORD_FILE: /app/ots/federation/daemon-admin.secret
+      OTS_RABBITMQ_SERVER_ADDRESS: "${OTS_RABBITMQ_SERVER_ADDRESS:-rabbitmq}"
+      OTS_RABBITMQ_USERNAME: "${OTS_RABBITMQ_USERNAME:?Ustaw OTS_RABBITMQ_USERNAME}"
+      OTS_RABBITMQ_PASSWORD: "${OTS_RABBITMQ_PASSWORD:?Ustaw OTS_RABBITMQ_PASSWORD}"
+    volumes:
+      # Ten sam wolumen (albo katalog) co /app/ots w usługach ots i eud_ssl z oficjalnego
+      # compose.yaml. Nazwa musi się zgadzać: ustaw OTS_FEDERATION_DATA na nazwę
+      # wolumenu albo ścieżkę katalogu z tamtego pliku.
+      - "${OTS_FEDERATION_DATA:-ots_data}:/app/ots"
+    depends_on:
+      - ots
+
+# Potrzebne tylko, gdy OTS_FEDERATION_DATA jest nazwą wolumenu (domyślnie ots_data);
+# ta sama nazwa musi być zadeklarowana w oficjalnym compose.yaml.
+volumes:
+  ots_data: {}

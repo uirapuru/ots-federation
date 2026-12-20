@@ -1,0 +1,11 @@
+<event version="2.0" uid="GeoChat.ANDROID-alfa000000000001.All Chat Rooms.3b1d" type="b-t-f" how="h-g-i-g-o" time="2026-09-30T10:05:00.000Z" start="2026-09-30T10:05:00.000Z" stale="2026-10-01T10:05:00.000Z">
+  <point lat="51.107883" lon="17.038538" hae="9999999.0" ce="9999999.0" le="9999999.0"/>
+  <detail>
+    <__chat parent="RootContactGroup" groupOwner="false" messageId="3b1d" chatroom="All Chat Rooms" id="All Chat Rooms" senderCallsign="ALFA">
+      <chatgrp id="All Chat Rooms" uid0="ANDROID-alfa000000000001" uid1="All Chat Rooms"/>
+    </__chat>
+    <link uid="ANDROID-alfa000000000001" type="a-f-G-U-C" relation="p-p"/>
+    <__serverdestination destinations="192.0.2.50:4242:tcp:ANDROID-alfa000000000001"/>
+    <remarks source="BAO.F.ATAK.ANDROID-alfa000000000001" time="2026-09-30T10:05:00.000Z">zbiorka za piec minut</remarks>
+  </detail>
+</event>

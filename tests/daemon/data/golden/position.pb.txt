@@ -1,0 +1,17 @@
+sendTime: 1790762400000
+startTime: 1790762400000
+staleTime: 1790762760000
+lat: 51.107883
+lon: 17.038538
+hae: 152.3
+ce: 9.9
+le: 9999999.0
+uid: "ANDROID-alfa000000000001"
+type: "a-f-G-U-C"
+coordSource: "h-e"
+other: "<detail>\n    <takv os=\"34\" version=\"5.8.0.1 (a1b2c3d4).1759212000-CIV\" device=\"SAMSUNG SM-G766B\" platform=\"ATAK-CIV\"/>\n    <contact endpoint=\"*:-1:stcp\" callsign=\"ALFA\"/>\n    <uid Droid=\"ALFA\"/>\n    \n    <__group role=\"Team Member\" name=\"Cyan\"/>\n    \n    \n  </detail>"
+battery: 87
+ploc: "GPS"
+palt: "GPS"
+speed: 1.2
+course: 123.4

@@ -1,0 +1,305 @@
+from pathlib import Path
+
+import gevent
+
+from ots_federation.state import HubSettings
+from ots_federation.supervisor import DaemonConfig, Supervisor, daemon_environment
+
+APP_CONFIG = {
+    "OTS_SSL_STREAMING_PORT": 8089,
+    "OTS_RABBITMQ_SERVER_ADDRESS": "rabbitmq",
+    "OTS_RABBITMQ_USERNAME": "guest",
+    "OTS_RABBITMQ_PASSWORD": "rabbit-secret",
+}
+HUB = HubSettings("hub.example:9102", "hub.example", "CA")
+
+
+class FakeProc:
+    def __init__(self, code=None):
+        self.code = code
+        self.pid = 4242
+        self.terminated = False
+
+    def poll(self):
+        return self.code
+
+    def terminate(self):
+        self.terminated = True
+        self.code = -15
+
+    def kill(self):
+        self.code = -9
+
+    def wait(self, timeout=None):
+        return self.code
+
+
+class Popen:
+    def __init__(self, procs=None):
+        self.calls = []
+        self.procs = list(procs or [])
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        return self.procs.pop(0) if self.procs else FakeProc(None)
+
+
+def config(tmp_path, mode="subprocess"):
+    python = tmp_path / "python"
+    python.write_text("")
+    return DaemonConfig(mode, python, "http://127.0.0.1:9110", "http://127.0.0.1:9109/metrics")
+
+
+def env_for(tmp_path):
+    return daemon_environment(APP_CONFIG, {}, tmp_path, "alfa", HUB, ("admin", "admin-secret"))
+
+
+def test_daemon_environment_mapping(tmp_path):
+    env = daemon_environment(APP_CONFIG, {"OTS_FEDERATION_COT_HOST": "eud", "OTS_FEDERATION_API_HOST": "web"},
+                             tmp_path, "alfa", HUB, ("admin", "admin-secret"))
+    assert env == {
+        "FED_ENV_NAME": "alfa", "FED_HUB_ADDRESS": "hub.example:9102", "FED_HUB_SERVER_NAME": "hub.example",
+        "FED_OTS_COT_SSL_PORT": "8089",
+        "OTS_RABBITMQ_SERVER_ADDRESS": "rabbitmq", "OTS_RABBITMQ_USERNAME": "guest",
+        "OTS_RABBITMQ_PASSWORD": "rabbit-secret",
+        "FED_CONFIG_DIR": str(tmp_path / "daemon"), "FED_TLS_DIR": str(tmp_path / "daemon" / "tls"),
+        "FED_USERS_DIR": str(tmp_path / "daemon" / "users"),
+        "FED_OTS_ADMIN_USERNAME": "admin", "FED_OTS_ADMIN_PASSWORD": "admin-secret",
+        "FED_OTS_COT_SSL_HOST": "eud", "FED_OTS_MARTI_HOST": "127.0.0.1", "FED_OTS_API_HOST": "web",
+    }
+
+
+def test_daemon_environment_without_hub_omits_hub(tmp_path):
+    env = daemon_environment(APP_CONFIG, {}, tmp_path, "alfa", None, ("a", "b"))
+    assert "FED_HUB_ADDRESS" not in env and "FED_HUB_SERVER_NAME" not in env
+
+
+def test_spawns_daemon_with_env(tmp_path):
+    popen = Popen()
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen, sleep=lambda s: None)
+    sup.start()
+    try:
+        argv, kwargs = popen.calls[0]
+        assert argv == [str(tmp_path / "python"), "-m", "ots_federation_daemon"]
+        assert kwargs["env"]["FED_ENV_NAME"] == "alfa"
+        assert kwargs["env"]["FED_USERS_DIR"] == str(tmp_path / "daemon" / "users")
+        assert (tmp_path / "daemon.log").exists()
+        status = sup.status()
+        assert status["running"] is True and status["pid"] == 4242 and status["mode"] == "subprocess"
+        assert "secret" not in repr(status)
+    finally:
+        sup.stop()
+    assert sup.status()["running"] is False
+
+
+def test_second_supervisor_does_not_spawn(tmp_path):
+    first_popen, second_popen = Popen(), Popen()
+    first = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=first_popen, sleep=lambda s: None)
+    second = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=second_popen, sleep=lambda s: None)
+    first.start()
+    try:
+        second.start()
+        assert len(first_popen.calls) == 1 and second_popen.calls == []
+        assert second.status()["running"] is False
+        assert second.status()["lock_owner"] is not None
+    finally:
+        second.stop()
+        first.stop()
+
+
+def test_restarts_with_backoff(tmp_path):
+    popen = Popen([FakeProc(1), FakeProc(2), FakeProc(3), FakeProc(None)])
+    delays = []
+    holder = {}
+
+    def sleep(seconds):
+        delays.append(seconds)
+        gevent.sleep(0)
+
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen, sleep=sleep)
+    holder["sup"] = sup
+    sup.start()
+    try:
+        gevent.sleep(0.05)
+        assert delays[:3] == [1, 2, 4]
+        assert len(popen.calls) == 4
+        status = sup.status()
+        assert status["restarts"] == 3 and status["running"] is True
+    finally:
+        sup.stop()
+
+
+def test_backoff_capped_at_60(tmp_path):
+    popen = Popen([FakeProc(1) for _ in range(9)] + [FakeProc(None)])
+    delays = []
+
+    def sleep(seconds):
+        delays.append(seconds)
+        gevent.sleep(0)
+
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen, sleep=sleep)
+    sup.start()
+    try:
+        gevent.sleep(0.05)
+        assert delays[:9] == [1, 2, 4, 8, 16, 32, 60, 60, 60]
+    finally:
+        sup.stop()
+
+
+def test_external_mode_never_spawns(tmp_path):
+    popen = Popen()
+    sup = Supervisor(tmp_path, config(tmp_path, "external"), env_for(tmp_path), popen=popen)
+    sup.start()
+    sup.stop()
+    assert popen.calls == []
+    assert sup.status()["mode"] == "external" and sup.status()["running"] is False
+
+
+def test_missing_daemon_python_reported_in_status(tmp_path):
+    popen = Popen()
+    cfg = DaemonConfig("subprocess", tmp_path / "nope" / "python", "u", "m")
+    sup = Supervisor(tmp_path, cfg, env_for(tmp_path), popen=popen, sleep=lambda s: gevent.sleep(1))
+    sup.start()
+    try:
+        status = sup.status()
+        assert status["running"] is False and popen.calls == []
+        assert "not found" in status["last_exit"]
+    finally:
+        sup.stop()
+
+
+def test_popen_oserror_reported(tmp_path):
+    def broken(argv, **kwargs):
+        raise OSError("exec format error")
+
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=broken, sleep=lambda s: gevent.sleep(1))
+    sup.start()
+    try:
+        assert "exec format error" in sup.status()["last_exit"]
+    finally:
+        sup.stop()
+
+
+def test_config_from_env_defaults(tmp_path):
+    cfg = DaemonConfig.from_env({}, tmp_path)
+    assert cfg.mode == "subprocess"
+    assert cfg.python == tmp_path / "venv" / "bin" / "python"
+    assert cfg.diag_url == "http://127.0.0.1:9110" and cfg.metrics_url == "http://127.0.0.1:9109/metrics"
+    assert DaemonConfig.from_env({"OTS_FEDERATION_DAEMON_MODE": "external"}, tmp_path).mode == "external"
+
+
+def test_takeover_after_holder_releases_lock(tmp_path):
+    first_popen, second_popen = Popen(), Popen()
+    first = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=first_popen)
+    second = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=second_popen,
+                        lock_sleep=lambda s: gevent.sleep(0.01))
+    first.start()
+    second.start()
+    try:
+        gevent.sleep(0.03)
+        assert second_popen.calls == []
+        first.stop()
+        gevent.sleep(0.1)
+        assert len(second_popen.calls) == 1
+        assert second.status()["running"] is True
+    finally:
+        second.stop()
+        first.stop()
+
+
+class Kills:
+    """Fake os.kill + /proc: the pid disappears once it gets SIGTERM."""
+    def __init__(self, cmdlines):
+        self.cmdlines = dict(cmdlines)
+        self.signals = []
+
+    def kill(self, pid, sig):
+        self.signals.append((pid, sig))
+        self.cmdlines.pop(pid, None)
+
+    def read(self, pid):
+        return self.cmdlines.get(pid)
+
+
+def test_orphan_from_pid_file_terminated_before_spawn(tmp_path):
+    (tmp_path / "daemon.pid").write_text("777")
+    fake = Kills({777: "/x/python -m ots_federation_daemon"})
+    popen = Popen()
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen,
+                     kill=fake.kill, read_cmdline=fake.read)
+    sup.start()
+    try:
+        gevent.sleep(0.05)
+        assert [pid for pid, _ in fake.signals] == [777]
+        assert len(popen.calls) == 1
+        assert (tmp_path / "daemon.pid").read_text() == "4242"
+    finally:
+        sup.stop()
+
+
+def test_unrelated_pid_in_pid_file_not_killed(tmp_path):
+    (tmp_path / "daemon.pid").write_text("888")
+    fake = Kills({888: "/usr/bin/vim notes.txt"})
+    popen = Popen()
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen,
+                     kill=fake.kill, read_cmdline=fake.read)
+    sup.start()
+    try:
+        gevent.sleep(0.05)
+        assert fake.signals == [] and len(popen.calls) == 1
+    finally:
+        sup.stop()
+
+
+def test_child_gets_parent_death_signal(tmp_path):
+    popen = Popen()
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen)
+    sup.start()
+    try:
+        assert callable(popen.calls[0][1]["preexec_fn"])
+    finally:
+        sup.stop()
+
+
+def test_stop_reaps_after_kill(tmp_path):
+    class Stubborn(FakeProc):
+        def __init__(self):
+            super().__init__(None)
+            self.waits = []
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.code = -9
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            return self.code
+
+    proc = Stubborn()
+    ticks = iter(range(0, 10000, 3))
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=Popen([proc]),
+                     clock=lambda: next(ticks))
+    sup.start()
+    sup.stop()
+    assert proc.terminated and proc.code == -9 and proc.waits == [5]
+
+
+def test_loop_survives_unexpected_error(tmp_path):
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return FakeProc(None)
+
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen,
+                     sleep=lambda s: gevent.sleep(0))
+    sup.start()
+    try:
+        gevent.sleep(0.05)
+        assert len(calls) == 2 and sup.status()["running"] is True
+    finally:
+        sup.stop()

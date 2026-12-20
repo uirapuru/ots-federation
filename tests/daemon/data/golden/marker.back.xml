@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<event version="2.0" uid="8f0c1d52-6b1e-4d7a-9c55-3e2f1a0b9d11" type="a-h-G" how="h-g-i-g-o" time="2026-09-30T10:01:00Z" start="2026-09-30T10:01:00Z" stale="2026-10-01T10:01:00Z"><point lat="51.11" lon="17.03" hae="120.0" ce="9999999.0" le="9999999.0"/><detail>
+    <status readiness="true"/>
+    <archive/>
+    <link uid="ANDROID-alfa000000000001" production_time="2026-09-30T10:01:00.000Z" type="a-f-G-U-C" parent_callsign="ALFA" relation="p-p"/>
+    <contact callsign="H.10.100000"/>
+    <remarks/>
+    <color argb="-1"/>
+    <precisionlocation altsrc="DTED0"/>
+    <usericon iconsetpath="COT_MAPPING_2525B/a-h/a-h-G"/>
+  <track speed="0.0" course="0.0"/></detail></event>

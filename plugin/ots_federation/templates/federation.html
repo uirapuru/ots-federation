@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+<meta charset="utf-8">
+<title>{{ t.title }}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#fff; --fg:#1d2433; --muted:#667085; --line:#e4e7ec; --card:#f9fafb; --ok:#12805c; --warn:#b54708; --bad:#b42318; --acc:#1f6feb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1a1b1e; --fg:#e6e8eb; --muted:#9aa1ad; --line:#2c2e33; --card:#222327; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#58a6ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px 20px 40px; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:16px; margin:24px 0 8px; }
+  h3 { font-size:14px; margin:14px 0 6px; }
+  .muted { color:var(--muted); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin:10px 0; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; border:1px solid currentColor; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; width:220px; }
+  button { font:inherit; padding:5px 12px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--fg); cursor:pointer; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button.danger { color:var(--bad); border-color:var(--bad); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  input[type=text], textarea { font:inherit; width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+  textarea { font-family:ui-monospace, monospace; font-size:12px; min-height:110px; }
+  label { display:block; margin:8px 0 2px; font-weight:600; }
+  .check { font-weight:normal; display:flex; gap:6px; align-items:center; margin:3px 0; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:2px 10px; }
+  .tabs { display:flex; gap:4px; margin:12px 0 0; flex-wrap:wrap; }
+  .tabs button.active { background:var(--acc); color:#fff; border-color:var(--acc); }
+  .note { border-left:3px solid var(--warn); padding:6px 10px; background:var(--card); margin:8px 0; }
+  .error { border-left:3px solid var(--bad); padding:6px 10px; background:var(--card); margin:8px 0; }
+  .hidden { display:none; }
+  code { font-size:12px; }
+</style>
+</head>
+<body>
+<h1>{{ t.title }}</h1>
+<div class="muted">{{ t.intro }}</div>
+<div id="banner"></div>
+
+<div class="tabs" role="tablist">
+  <button data-tab="list" class="active">{{ t.tab_federations }}</button>
+  <button data-tab="new">{{ t.tab_new }}</button>
+  <button data-tab="settings">{{ t.tab_settings }}</button>
+  <button data-tab="diag">{{ t.tab_diag }}</button>
+</div>
+
+<section id="tab-list">
+  <div id="summary" class="card muted">{{ t.loading }}</div>
+  <div id="federations"></div>
+</section>
+
+<section id="tab-new" class="hidden">
+  <form id="new-form">
+    <label for="n-partner">{{ t.partner_name }}</label>
+    <input type="text" id="n-partner" maxlength="64" required>
+    <label for="n-ca">{{ t.partner_ca }}</label>
+    <textarea id="n-ca" placeholder="-----BEGIN CERTIFICATE-----" required></textarea>
+    <div class="row muted">{{ t.file }} <input type="file" id="n-ca-file" accept=".pem,.crt,.cer"></div>
+    <label for="n-group">{{ t.join_group }}</label>
+    <input type="text" id="n-group" maxlength="8" placeholder="FED-XXXX">
+    <label for="n-incoming">{{ t.incoming_group }}</label>
+    <input type="text" id="n-incoming" maxlength="64" placeholder="{{ t.incoming_default }}">
+    <label>{{ t.viewers }}</label>
+    <div id="n-viewers" class="grid"></div>
+    <div style="margin-top:12px"><button type="submit" class="primary" id="n-submit">{{ t.create }}</button></div>
+  </form>
+</section>
+
+<section id="tab-settings" class="hidden">
+  <div class="card">
+    <label for="s-name">{{ t.server_name }}</label>
+    <div class="row"><input type="text" id="s-name" style="flex:1"><button id="s-save">{{ t.save }}</button></div>
+    <div class="muted">{{ t.server_hint }} {{ t.restart_note }}</div>
+  </div>
+  <div class="card">
+    <h3>{{ t.our_ca }}</h3>
+    <div><span class="muted">{{ t.fingerprint }}:</span> <code id="s-ca-fp">–</code></div>
+    <div class="row" style="margin-top:8px">
+      <a href="{{ base }}/export-ca"><button type="button">{{ t.download_ca }}</button></a>
+      <a href="{{ base }}/backup"><button type="button">{{ t.download_backup }}</button></a>
+    </div>
+    <div class="muted">{{ t.backup_hint }}</div>
+  </div>
+  <div class="card">
+    <h3>{{ t.hub }}</h3>
+    <label for="h-address">{{ t.hub_address }}</label>
+    <input type="text" id="h-address">
+    <label for="h-name">{{ t.hub_server_name }}</label>
+    <input type="text" id="h-name">
+    <label for="h-ca">{{ t.hub_ca }}</label>
+    <textarea id="h-ca" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+    <div class="muted" id="h-fp"></div>
+    <div style="margin-top:8px"><button id="h-save" class="primary">{{ t.save }}</button></div>
+    <div class="muted">{{ t.restart_note }}</div>
+  </div>
+</section>
+
+<section id="tab-diag" class="hidden">
+  <div class="row" style="margin-top:12px">
+    <button id="d-refresh">{{ t.refresh }}</button>
+    <button id="d-probe">{{ t.probe }}</button>
+    <span id="d-probe-result"></span>
+  </div>
+  <div id="d-hub" class="card">–</div>
+  <h2>{{ t.counters }}</h2>
+  <div id="d-counters">–</div>
+  <h2>{{ t.drops }}</h2>
+  <div id="d-drops">–</div>
+</section>
+
+<script>
+(function () {
+  "use strict";
+  var BASE = {{ base | tojson }};
+  var T = {{ t_json }};
+  var LANG = {{ lang | tojson }};
+  var csrfToken = {% if csrf_value %}{{ csrf_value | tojson }}{% else %}null{% endif %};
+  var NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  function missionOk(name) { return name.length > 0 && name.length <= 128 && !/[\u0000-\u001f\u007f-\u009f]/.test(name); }
+  var state = null;
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) {
+      if (k === "text") node.textContent = attrs[k];
+      else if (k === "class") node.className = attrs[k];
+      else node.setAttribute(k, attrs[k]);
+    });
+    (children || []).forEach(function (c) { if (c) node.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+    return node;
+  }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); return node; }
+  function fmt(key, values) { return T[key].replace(/\{(\w+)\}/g, function (_, k) { return values[k]; }); }
+  function fmtTime(value) {
+    if (!value) return "–";
+    var d = typeof value === "number" ? new Date(value * 1000) : new Date(value);
+    return isNaN(d) ? String(value) : d.toLocaleString(LANG);
+  }
+  function request(method, path, body) {
+    var headers = {"Accept": "application/json"};
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (csrfToken && method !== "GET") headers["X-CSRFToken"] = csrfToken;
+    return fetch(BASE + path, {method: method, headers: headers, credentials: "same-origin",
+                               body: body === undefined ? undefined : JSON.stringify(body)})
+      .then(function (r) {
+        return r.json().catch(function () { return {message: "HTTP " + r.status}; })
+          .then(function (data) { if (!r.ok) throw new Error(data.message || data.error || ("HTTP " + r.status)); return data; });
+      });
+  }
+  function notice(message, kind) {
+    var node = el("div", {class: kind, text: message});
+    $("banner").insertBefore(node, $("banner").firstChild);
+    setTimeout(function () { node.remove(); }, 12000);
+  }
+  function checkboxes(box, items, selected, extra) {
+    clear(box);
+    if (!items.length) box.appendChild(el("span", {class: "muted", text: T.none}));
+    items.forEach(function (name) {
+      var input = el("input", {type: "checkbox", value: name});
+      input.checked = selected.indexOf(name) >= 0;
+      var label = el("label", {class: "check"}, [input, name]);
+      if (extra) extra(input, label, name);
+      box.appendChild(label);
+    });
+    return box;
+  }
+  function checked(box) {
+    return Array.prototype.map.call(box.querySelectorAll("input:checked"), function (x) { return x.value; });
+  }
+  function readFile(input, target) {
+    input.addEventListener("change", function (ev) {
+      var file = ev.target.files[0];
+      if (file && file.size < 16384) file.text().then(function (t) { target.value = t.trim(); });
+    });
+  }
+
+  document.querySelectorAll(".tabs button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      document.querySelectorAll(".tabs button").forEach(function (x) { x.classList.toggle("active", x === b); });
+      ["list", "new", "settings", "diag"].forEach(function (t) { $("tab-" + t).classList.toggle("hidden", t !== b.dataset.tab); });
+      if (b.dataset.tab === "diag") loadDiag();
+    });
+  });
+
+  // --- federations --------------------------------------------------------------
+  function renderSummary(s) {
+    var box = clear($("summary"));
+    box.classList.remove("muted");
+    var d = s.daemon;
+    var daemonText = !d ? T.daemon_stopped : d.mode === "external" ? T.daemon_external : d.running ? T.daemon_running : T.daemon_stopped;
+    box.appendChild(el("div", {class: "row"}, [
+      el("span", {class: "pill " + (d && (d.running || d.mode === "external") ? "ok" : "bad"), text: T.daemon + ": " + daemonText}),
+      el("span", {text: s.server_name || ""}),
+      el("span", {class: "muted", text: T.our_ca + " – " + T.fingerprint + ": " + (s.ca_fingerprint || "–")})
+    ]));
+    if (d && d.last_exit && !d.running) box.appendChild(el("div", {class: "muted", text: d.last_exit}));
+    var banner = $("banner");
+    banner.querySelectorAll(".sticky").forEach(function (n) { n.remove(); });
+    [s.ca_error, s.state_error].forEach(function (m) { if (m) banner.appendChild(el("div", {class: "error sticky", text: m})); });
+    if (!s.state_error && !s.server_name) banner.appendChild(el("div", {class: "note sticky", text: T.server_name_missing}));
+  }
+
+  function missionPicker(box, s, f) {
+    checkboxes(box, s.missions.map(function (m) { return m.name; }), f.scope.missions, function (input, label, name) {
+      var info = s.missions.filter(function (m) { return m.name === name; })[0];
+      if (!missionOk(name)) { input.disabled = true; label.appendChild(el("span", {class: "muted", text: " (" + T.mission_bad_name + ")"})); }
+      if (info && info.password_protected) {
+        label.appendChild(el("span", {class: "warn", text: " (" + T.password_protected + ")"}));
+        input.addEventListener("change", function () { if (input.checked) notice(T.mission_password_warning, "note"); });
+      }
+    });
+    var warn = el("div", {class: "note hidden", text: T.mission_password_warning});
+    function update() {
+      var any = checked(box).some(function (n) { return s.missions.some(function (m) { return m.name === n && m.password_protected; }); });
+      warn.classList.toggle("hidden", !any);
+    }
+    box.addEventListener("change", update); update();
+    return warn;
+  }
+
+  function renderFederation(s, f) {
+    var card = el("div", {class: "card"});
+    card.appendChild(el("div", {class: "row"}, [el("b", {text: f.partner}), el("code", {text: f.group}),
+      el("span", {class: "muted", text: T.created + " " + fmtTime(f.created_at) + " (" + f.created_by + ")"})]));
+    var info = el("table");
+    info.appendChild(el("tr", {}, [el("th", {text: T.partner_fp}), el("td", {}, [el("code", {text: f.partner_ca_fingerprint || "–"})])]));
+    card.appendChild(info);
+
+    // what we send
+    card.appendChild(el("h3", {text: T.scope}));
+    var empty = !f.scope.all && !f.scope.groups.length && !f.scope.missions.length;
+    if (empty) card.appendChild(el("div", {class: "note", text: T.scope_nothing}));
+    var all = el("input", {type: "checkbox"}); all.checked = f.scope.all;
+    card.appendChild(el("label", {class: "check"}, [all, T.scope_all]));
+    card.appendChild(el("label", {text: T.scope_groups}));
+    // A group that receives another partner's data passes that data on when it is in scope.
+    var incomingOf = {};
+    s.federations.forEach(function (o) { if (o.group !== f.group) incomingOf[o.incoming_group] = o.partner; });
+    function relayWarning(name) { return fmt("scope_incoming_warning", {group: name, partner: incomingOf[name]}); }
+    var groups = checkboxes(el("div", {class: "grid"}), s.groups.filter(function (g) { return NAME_RE.test(g); }), f.scope.groups,
+      function (input, label, name) {
+        if (!(name in incomingOf)) return;
+        label.appendChild(el("span", {class: "warn", text: " (" + incomingOf[name] + ")"}));
+        input.addEventListener("change", function () { if (input.checked) notice(relayWarning(name), "note"); });
+      });
+    card.appendChild(groups);
+    var relay = el("div", {class: "note hidden"});
+    function updateRelay() {
+      var hit = checked(groups).filter(function (n) { return n in incomingOf; });
+      relay.textContent = hit.map(relayWarning).join(" ");
+      relay.classList.toggle("hidden", !hit.length);
+    }
+    groups.addEventListener("change", updateRelay); updateRelay();
+    card.appendChild(relay);
+    card.appendChild(el("label", {text: T.scope_missions}));
+    var missions = el("div", {class: "grid"});
+    var warn = missionPicker(missions, s, f);
+    card.appendChild(missions); card.appendChild(warn);
+    var saveScope = el("button", {class: "primary", text: T.save});
+    saveScope.addEventListener("click", function () {
+      var body = {all: all.checked, groups: checked(groups), missions: checked(missions)};
+      if (body.all) {
+        if (!f.scope.all && !window.confirm(T.scope_all_confirm)) return;
+        body.confirm_all = true;
+      }
+      saveScope.disabled = true;
+      request("PUT", "/federations/" + f.group + "/scope", body)
+        .then(function () { notice(T.saved, "note"); refresh(); })
+        .catch(function (e) { notice(e.message, "error"); saveScope.disabled = false; });
+    });
+    card.appendChild(el("div", {style: "margin-top:6px"}, [saveScope]));
+
+    // what we receive
+    card.appendChild(el("h3", {text: T.incoming}));
+    card.appendChild(el("label", {text: T.incoming_group}));
+    var incoming = el("input", {type: "text", value: f.incoming_group, maxlength: "64"});
+    card.appendChild(incoming);
+    card.appendChild(el("label", {text: T.viewers}));
+    var viewers = checkboxes(el("div", {class: "grid"}), s.users, f.viewers);
+    card.appendChild(viewers);
+    card.appendChild(el("label", {text: T.partner_groups}));
+    var partnerGroups = el("input", {type: "text", value: f.partner_groups.join(", ")});
+    card.appendChild(partnerGroups);
+    card.appendChild(el("div", {class: "muted", text: T.partner_groups_hint}));
+    var saveIn = el("button", {class: "primary", text: T.save});
+    saveIn.addEventListener("click", function () {
+      saveIn.disabled = true;
+      request("PUT", "/federations/" + f.group + "/incoming", {
+        incoming_group: incoming.value.trim(), viewers: checked(viewers),
+        partner_groups: partnerGroups.value.split(",").map(function (x) { return x.trim(); }).filter(Boolean)
+      }).then(function () { notice(T.saved, "note"); refresh(); })
+        .catch(function (e) { notice(e.message, "error"); saveIn.disabled = false; });
+    });
+    var remove = el("button", {class: "danger", text: T.delete});
+    remove.addEventListener("click", function () {
+      if (!window.confirm(fmt("delete_confirm", {group: f.group, partner: f.partner}))) return;
+      remove.disabled = true;
+      request("DELETE", "/federations/" + f.group)
+        .then(function () { notice(T.deleted, "note"); refresh(); })
+        .catch(function (e) { notice(e.message, "error"); remove.disabled = false; });
+    });
+    card.appendChild(el("div", {class: "row", style: "margin-top:6px"}, [saveIn, remove]));
+    return card;
+  }
+
+  function render(s) {
+    renderSummary(s);
+    var root = clear($("federations"));
+    if (!s.federations.length) root.appendChild(el("div", {class: "card muted", text: T.no_federations}));
+    s.federations.forEach(function (f) { root.appendChild(renderFederation(s, f)); });
+    checkboxes($("n-viewers"), s.users, []);
+    $("s-name").value = s.server_name || "";
+    $("s-ca-fp").textContent = s.ca_fingerprint || "–";
+    $("h-save").disabled = !s.server_name;
+    if (s.hub) {
+      $("h-address").value = s.hub.address; $("h-name").value = s.hub.server_name;
+      $("h-fp").textContent = T.fingerprint + ": " + (s.hub.ca_fingerprint || "–");
+    } else { $("h-fp").textContent = T.hub_none; }
+  }
+
+  function refresh() {
+    return request("GET", "/state").then(function (s) { state = s; render(s); })
+      .catch(function (e) { clear($("summary")).appendChild(el("span", {class: "bad", text: e.message})); });
+  }
+
+  // --- new federation -------------------------------------------------------------
+  readFile($("n-ca-file"), $("n-ca"));
+  $("new-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var body = {partner: $("n-partner").value.trim(), partner_ca_pem: $("n-ca").value.trim(),
+                viewers: checked($("n-viewers"))};
+    if ($("n-group").value.trim()) body.group = $("n-group").value.trim().toUpperCase();
+    if ($("n-incoming").value.trim()) body.incoming_group = $("n-incoming").value.trim();
+    var btn = $("n-submit"); btn.disabled = true;
+    request("POST", "/federations", body).then(function (r) {
+      notice(fmt("created_ok", {group: r.federation.group}), "note");
+      $("new-form").reset();
+      document.querySelector('.tabs button[data-tab="list"]').click();
+      refresh();
+    }).catch(function (e) { notice(e.message, "error"); }).then(function () { btn.disabled = false; });
+  });
+
+  // --- server and hub ---------------------------------------------------------------
+  $("s-save").addEventListener("click", function () {
+    request("PUT", "/server", {name: $("s-name").value.trim()})
+      .then(function () { notice(T.saved, "note"); refresh(); })
+      .catch(function (e) { notice(e.message, "error"); });
+  });
+  $("h-save").addEventListener("click", function () {
+    var body = {address: $("h-address").value.trim(), server_name: $("h-name").value.trim(), ca_pem: $("h-ca").value.trim()};
+    request("PUT", "/hub", body)
+      .then(function () { $("h-ca").value = ""; notice(T.saved, "note"); refresh(); })
+      .catch(function (e) { notice(e.message, "error"); });
+  });
+
+  // --- diagnostics ------------------------------------------------------------------
+  function table(head, rows) {
+    var t = el("table");
+    t.appendChild(el("tr", {}, head.map(function (h) { return el("th", {text: h}); })));
+    rows.forEach(function (r) { t.appendChild(el("tr", {}, r.map(function (v) { return el("td", {text: v === null || v === undefined ? "–" : String(v)}); }))); });
+    return t;
+  }
+  function sum(o) { return Object.keys(o || {}).reduce(function (a, k) { return a + o[k]; }, 0); }
+  function loadDiag() {
+    request("GET", "/diag").then(function (d) {
+      var h = (d.status && d.status.hub) || {};
+      var connected = d.counters && d.counters.hubConnected !== null ? d.counters.hubConnected : h.connected;
+      clear($("d-hub")).appendChild(el("div", {class: "row"}, [
+        el("span", {class: "pill " + (connected ? "ok" : "bad"), text: connected ? T.hub_connected : T.hub_disconnected}),
+        el("span", {text: h.address || ""})]));
+      if (h.lastError) $("d-hub").appendChild(el("div", {class: "bad", text: fmtTime(h.lastErrorAt) + ": " + h.lastError}));
+      var groups = (d.counters && d.counters.groups) || {};
+      var names = (state ? state.federations : []).map(function (f) { return f.group; });
+      clear($("d-counters")).appendChild(table([T.group, T.partner, T.received, T.sent, T.dropped], names.map(function (g) {
+        var c = groups[g] || {};
+        var f = state.federations.filter(function (x) { return x.group === g; })[0];
+        return [g, f ? f.partner : "", sum(c.in), sum(c.out), sum(c.dropped)];
+      })));
+    }).catch(function (e) { clear($("d-hub")).appendChild(el("span", {class: "warn", text: e.message})); clear($("d-counters")); });
+    request("GET", "/drops?limit=50").then(function (d) {
+      var rows = d.drops || [];
+      clear($("d-drops")).appendChild(rows.length ? table([T.time, T.group, T.direction, T.reason, T.type], rows.map(function (x) {
+        return [fmtTime(x.at), x.group, x.direction === "in" ? T.from_partner : T.to_partner, x.reason, x.type];
+      })) : el("span", {class: "muted", text: T.no_drops}));
+    }).catch(function (e) { clear($("d-drops")).appendChild(el("span", {class: "muted", text: e.message})); });
+  }
+  $("d-refresh").addEventListener("click", function () { refresh().then(loadDiag); });
+  $("d-probe").addEventListener("click", function () {
+    var out = clear($("d-probe-result")), btn = $("d-probe");
+    btn.disabled = true; out.appendChild(el("span", {class: "muted", text: T.probing}));
+    request("POST", "/probe").then(function (r) {
+      clear(out).appendChild(r.ok ? el("span", {class: "ok", text: fmt("probe_ok", {ms: Math.round(r.ms)})})
+                                  : el("span", {class: "bad", text: fmt("probe_failed", {error: r.error || "?"})}));
+    }).catch(function (e) { clear(out).appendChild(el("span", {class: "bad", text: e.message})); })
+      .then(function () { btn.disabled = false; });
+  });
+
+  refresh();
+  // Periodic refresh only updates the summary, so unsaved edits in the cards stay.
+  setInterval(function () {
+    request("GET", "/state").then(function (s) { state = s; renderSummary(s); }).catch(function () {});
+  }, 30000);
+})();
+</script>
+</body>
+</html>
