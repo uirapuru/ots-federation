@@ -137,7 +137,7 @@ Partner łączy się do nas (TAK Server jest klientem):
 1. Wgraj nasze CA: `POST /Marti/api/federatecertificates`, formularz multipart, pole `file`.
    Wgranie restartuje serwer v2 TAK Servera i zrywa wszystkie jego sesje v2.
 2. Przypisz grupy dla tego CA: `POST /Marti/api/federatecagroups` z treścią
-   `{"caId":"<SHA-256 CA>","group":"__ANON__","direction":"BOTH"}`. Grupy ustawione per CA
+   `{"caId":"<SHA-256 CA>","group":"__ANON__","direction":"BOTH"}`. Grupy ustawione dla całego CA
    dostaje każdy przyszły federat tego CA.
 3. Dodaj połączenie wychodzące: `POST /Marti/api/outgoingconnections` z treścią
    `{"displayName":"nazwa_serwera","address":"<nasz adres>","port":9001,"enabled":true,"protocolVersion":2,"reconnectInterval":15,"unlimitedRetries":true,"tls":true}`.
@@ -146,11 +146,22 @@ Partner łączy się do nas (TAK Server jest klientem):
 
 Bez przypisanych grup połączenie działa, ale TAK Server nic nie wysyła.
 
+Wymagania po stronie TAK Servera 5.8:
+
+- Federacja v2 jest włączona w `CoreConfig.xml`: `<federation enableFederation="true">` i w
+  `<federation-server ...>` atrybuty `v2enabled="true"` oraz `v2port="9001"`.
+- Plik `CoreConfig.xml` jest zapisywalny dla użytkownika TAK Servera. Inaczej zmiany z REST
+  (federaci, grupy, połączenia wychodzące) żyją tylko w pamięci i giną po restarcie.
+
 Nasz serwer łączy się do TAK Servera (jest serwerem):
 
 1. Wgraj nasze CA tym samym wywołaniem `POST /Marti/api/federatecertificates`.
-2. Przypisz grupy dla CA (`federatecagroups`) albo dla federatu (`POST /Marti/api/federategroups`).
+2. Przypisz grupy dla CA (`federatecagroups`) albo dla federatu:
+   `POST /Marti/api/federategroups` z treścią `{"federateId":"<SHA-256 naszego certyfikatu klienta>","group":"__ANON__","direction":"BOTH"}`.
+   Identyfikator federata to odcisk SHA-256 naszego certyfikatu klienta (po pierwszym połączeniu widać go w `GET /Marti/api/federatedetails`).
 3. Podaj nam adres, port federacji v2 (domyślnie 9001) i pakiet CA TAK Servera.
+   Nazwy TLS partnera nie musisz podawać: demon odczytuje ją z certyfikatu partnera.
+   Opcjonalne pole „Nazwa TLS partnera” tylko ją nadpisuje.
    TAK Server tworzy federata sam przy pierwszym połączeniu, bez zatwierdzania.
 
 TAK Server nie sprawdza nazwy hosta naszego certyfikatu, ale wymaga naszego CA w swoim magazynie.
@@ -159,13 +170,17 @@ TAK Server nie sprawdza nazwy hosta naszego certyfikatu, ale wymaga naszego CA w
 
 W wbudowanej federacji OTS (`/api/federation/*`) administrator partnera robi to:
 
-1. Wgrywa nasze CA (`POST /api/federation/certificate`, plik w polu `cert_file`).
-2. Zakłada federata z `common_name` równym nazwie serwera z naszego SAN. OTS sprawdza SAN, nie CN
-   certyfikatu, więc inna wartość kończy się błędem `Hostname Verification Check failed`.
-3. Zakłada połączenie z adresem i portem naszego serwera i ustawia `auth_token_type` (pole wymagane,
-   np. `automatic`).
-4. Ustawia grupy IN i OUT. Nazwa grupy OUT musi równać się jednej z naszych `partner_groups`.
-5. Włącza połączenie.
+1. Zakłada grupę OTS (`POST /api/groups`) i użytkownika, który ją widzi, z członkostwem IN i OUT
+   (`PUT /api/groups`, pole `direction`). Użytkownik potrzebuje certyfikatu (`POST /api/certificate`).
+2. Wgrywa nasze CA (`POST /api/federation/certificate`, plik w polu `cert_file`).
+3. Tworzy federata (`POST /api/federation/federate`) z odpowiedzi z kroku 2, z `automatic_group_mapping: true`
+   i `common_name` równym nazwie serwera z naszego SAN. OTS sprawdza SAN, nie CN certyfikatu,
+   więc inna wartość kończy się błędem `Hostname Verification Check failed`.
+4. Zakłada połączenie (`POST /api/federation`) z adresem i portem naszego serwera, `protocol_version: "2"`
+   i `auth_token_type` (pole wymagane, np. `automatic`), z `enabled: false`.
+5. Przypisuje grupę do połączenia dla kierunków IN i OUT (`PUT /api/federation/groups`). Nazwa grupy OUT
+   musi równać się jednej z naszych `partner_groups`. Bez `automatic_group_mapping` OTS nie odwzorowuje etykiet.
+6. Włącza połączenie (`PATCH /api/federation`, `enabled: true`).
 
 Po dłuższym wyłączeniu naszego serwera `fed_daemon` OTS 1.8.3 nie łączy się sam (zob. znane ograniczenia).
 

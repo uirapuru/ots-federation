@@ -49,7 +49,7 @@ Czego jeszcze nie ma:
 - CA huba, jego adres i nazwa TLS. Wpisz je na ekranie wtyczki po ustawieniu nazwy naszego serwera.
 
 Zaufanie: wtyczka zapisuje wklejone CA partnera (`partner_ca_pem`) i pokazuje jego odcisk.
-Przy hubie to hub decyduje, które serwery mogą ze sobą rozmawiać, a demon nie sprawdza CA partnera.
+Przy łączu przez hub to hub decyduje, które serwery mogą ze sobą rozmawiać. Demon nie sprawdza wtedy CA partnera.
 Przy połączeniu bezpośrednim demon przyjmuje tylko partnera, którego certyfikat pochodzi z wklejonego
 pakietu CA. Nazwa hosta w certyfikacie partnera nie jest podstawą zaufania.
 

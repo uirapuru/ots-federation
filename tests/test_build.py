@@ -36,8 +36,10 @@ def test_wheel_has_both_packages_and_entry_point():
 @pytest.mark.parametrize("arch", ["amd64", "arm64"])
 def test_wheelhouse_has_pinned_deps(arch):
     files = [p.name for p in (ROOT / "dist" / f"wheelhouse-{arch}").glob("*.whl")]
-    for needle in ("grpcio-1.84.0", "protobuf-7.36.2", "lxml-6.1.3", "cryptography-50.0.1", "cffi-2.1.1", "ots_federation-"):
+    for needle in ("grpcio-1.84.0", "protobuf-7.36.2", "lxml-6.1.3", "cryptography-50.0.1", "cffi-2.1.1", "pycparser-", "ots_federation-"):
         assert any(f.startswith(needle) for f in files), needle
+    for tag in ("cp312", "cp313"):
+        assert any(f.startswith("cffi-2.1.1") and tag in f for f in files), f"cffi {tag}"
 
 
 @docker

@@ -107,7 +107,7 @@ To dotyczy obu kierunków połączenia.
 
 TAK Server identyfikuje federata po odcisku SHA-256 certyfikatu klienta. Po odnowieniu certyfikatu
 powstaje nowy federat bez grup. Ruch wraca dopiero po przypisaniu grup. Jeśli administrator
-TAK Servera ustawi grupy per CA (`federatecagroups`), nowy federat dostaje je automatycznie.
+TAK Servera ustawi grupy dla całego CA (`federatecagroups`), nowy federat dostaje je automatycznie.
 
 ### Wgranie albo usunięcie CA restartuje serwer v2 TAK Servera
 
