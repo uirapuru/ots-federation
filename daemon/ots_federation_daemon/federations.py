@@ -1,9 +1,10 @@
-"""Federation list the plugin writes for the daemon: daemon/federations.json (format version 1).
+"""Federation list the plugin writes for the daemon: daemon/federations.json (format version 2; version 1 is still read).
 
 Module free of cryptography dependencies. The plugin keeps its own copy of the name rules
 (ots_federation.web), because it must not import the daemon.
 """
 
+import ipaddress
 import json
 import re
 import secrets
@@ -21,7 +22,16 @@ CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 # Mission names are only compared, never used as a routing key: ATAK names keep spaces and letters.
 MAX_MISSION_NAME = 128
 FEDERATIONS_KEY = "federations.json"
-FORMAT_VERSION = 1
+# Pinned partner CA bundles of direct federations: <config_dir>/partners/<group>.pem
+PARTNERS_DIR = "partners"
+FORMAT_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)
+LINKS = ("hub", "direct")
+DIRECTIONS = ("outbound", "inbound")
+# RFC 1123 host name: dot-separated labels of letters, digits and inner hyphens.
+HOSTNAME_PATTERN = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 
 
 class InvalidFederations(ValueError):
@@ -47,6 +57,38 @@ class FederationEntry:
     scope: Scope = field(default_factory=Scope)
     incoming_group: str = ""
     partner_groups: tuple[str, ...] = ()
+    link: str = "hub"
+    direction: str = ""
+    partner_address: str = ""
+    partner_server_name: str = ""
+
+
+def parse_address(value: str) -> tuple[str, int]:
+    """Split "host:port" (IPv6 as "[addr]:port") into (host, port); raises InvalidFederations."""
+    def bad() -> InvalidFederations:
+        return InvalidFederations(f"bad address (expected host:port): {value!r}")
+
+    if not isinstance(value, str):
+        raise bad()
+    if value.startswith("["):
+        host, sep, rest = value[1:].partition("]")
+        if not sep or not rest.startswith(":"):
+            raise bad()
+        port_text = rest[1:]
+        try:
+            if ipaddress.ip_address(host).version != 6:
+                raise bad()
+        except ValueError:
+            raise bad() from None
+    else:
+        host, sep, port_text = value.rpartition(":")
+        if not sep or ":" in host:
+            raise bad()
+        if not HOSTNAME_PATTERN.fullmatch(host):
+            raise bad()
+    if not (port_text.isascii() and port_text.isdigit()) or not 1 <= int(port_text) <= 65535:
+        raise bad()
+    return host, int(port_text)
 
 
 def _bad(item) -> InvalidFederations:
@@ -86,6 +128,29 @@ def _parse_scope(item, raw) -> Scope:
     return Scope(all_, _names(item, raw.get("groups")), _missions(item, raw.get("missions")))
 
 
+def _parse_link(item) -> tuple[str, str, str, str]:
+    link = item.get("link", "hub")
+    direction = item.get("direction", "")
+    address = item.get("partner_address", "")
+    server_name = item.get("partner_server_name", "")
+    if link not in LINKS or not all(isinstance(v, str) for v in (direction, address, server_name)):
+        raise _bad(item)
+    if link == "hub":
+        if direction or address or server_name:
+            raise _bad(item)
+        return link, "", "", ""
+    if direction not in DIRECTIONS:
+        raise _bad(item)
+    if direction == "inbound":
+        if address or server_name:
+            raise _bad(item)
+        return link, direction, "", ""
+    parse_address(address)
+    if server_name and not HOSTNAME_PATTERN.fullmatch(server_name):
+        raise _bad(item)
+    return link, direction, address, server_name
+
+
 def parse_federations(text: str) -> list[FederationEntry]:
     try:
         data = json.loads(text)
@@ -94,7 +159,7 @@ def parse_federations(text: str) -> list[FederationEntry]:
     if not isinstance(data, dict):
         raise InvalidFederations(f"{FEDERATIONS_KEY} must be an object")
     version = data.get("version")
-    if isinstance(version, bool) or version != FORMAT_VERSION:
+    if isinstance(version, bool) or version not in SUPPORTED_VERSIONS:
         raise InvalidFederations(f"unsupported {FEDERATIONS_KEY} version: {version!r}")
     items = data.get("federations")
     if not isinstance(items, list):
@@ -121,9 +186,11 @@ def parse_federations(text: str) -> list[FederationEntry]:
                 isinstance(g, str) and PARTNER_GROUP_PATTERN.fullmatch(g)
                 and not GROUP_PATTERN.fullmatch(g) for g in partner_groups):
             raise _bad(item)
+        link, direction, address, server_name = _parse_link(item)
         entries.append(FederationEntry(group, item["federation"], item["partner"],
                                        _parse_scope(item, item.get("scope")), incoming,
-                                       tuple(partner_groups)))
+                                       tuple(partner_groups), link, direction, address,
+                                       server_name))
     aliases = [g for e in entries for g in e.partner_groups]
     if len(set(aliases)) != len(aliases):
         raise InvalidFederations("partner group assigned to two federation groups")
@@ -139,6 +206,10 @@ def dump_federations(entries: Iterable[FederationEntry]) -> str:
                       "missions": list(e.scope.missions)},
             "incoming_group": e.incoming_group,
             "partner_groups": list(e.partner_groups),
+            "link": e.link,
+            **({"direction": e.direction} if e.link == "direct" else {}),
+            **({"partner_address": e.partner_address} if e.partner_address else {}),
+            **({"partner_server_name": e.partner_server_name} if e.partner_server_name else {}),
         })
     return json.dumps({"version": FORMAT_VERSION, "federations": out}, indent=2)
 

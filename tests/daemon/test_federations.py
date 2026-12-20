@@ -5,7 +5,7 @@ import pytest
 
 from ots_federation_daemon.federations import (
     GROUP_PATTERN, FederationEntry, InvalidFederations, Scope, dump_federations, new_group_name,
-    parse_federations,
+    parse_address, parse_federations,
 )
 from ots_federation_daemon.config import ConfigWatcher
 
@@ -41,7 +41,7 @@ def test_empty_list_is_valid():
 
 
 @pytest.mark.parametrize("text", [
-    json.dumps({"version": 2, "federations": []}), json.dumps({"federations": []}), "[]", "{",
+    json.dumps({"version": 3, "federations": []}), json.dumps({"federations": []}), "[]", "{",
     doc({"group": "FED-AAAA", "federation": "a"}),
     doc(fed(), fed()), doc(fed("FED-AAAI")), doc(fed(scope="x")),
     doc(fed(scope={"all": "yes"})), doc(fed(scope={"groups": "a"})), doc(fed(incoming_group=5)),
@@ -107,3 +107,75 @@ def test_bad_file_keeps_last_good_entries(tmp_path):
     assert [e.group for e in w.poll().entries] == ["FED-AAAA"]
     (cfg / "federations.json").write_text("{")
     assert [e.group for e in w.poll().entries] == ["FED-AAAA"]
+
+
+def doc2(*federations):
+    return json.dumps({"version": 2, "federations": list(federations)})
+
+
+def fed2(group="FED-AAAA", **extra):
+    return {"group": group, "federation": "f", "partner": "p", **extra}
+
+
+def test_v1_file_parses_as_hub_links():
+    entries = parse_federations(doc(fed()))
+    assert entries[0].link == "hub"
+    assert (entries[0].direction, entries[0].partner_address, entries[0].partner_server_name) == ("", "", "")
+
+
+def test_v2_direct_outbound_requires_address():
+    ok = parse_federations(doc2(fed2(link="direct", direction="outbound",
+                                     partner_address="tak.example.org:9102",
+                                     partner_server_name="tak.example.org")))[0]
+    assert (ok.link, ok.direction, ok.partner_address, ok.partner_server_name) == (
+        "direct", "outbound", "tak.example.org:9102", "tak.example.org")
+    for extra in ({"link": "direct", "direction": "outbound"},
+                  {"link": "direct", "direction": "outbound", "partner_address": "nohost"},
+                  {"link": "direct"},
+                  {"link": "direct", "direction": "sideways", "partner_address": "a:1"},
+                  {"link": "bogus"}):
+        with pytest.raises(InvalidFederations):
+            parse_federations(doc2(fed2(**extra)))
+
+
+def test_v2_inbound_rejects_address():
+    ok = parse_federations(doc2(fed2(link="direct", direction="inbound")))[0]
+    assert (ok.direction, ok.partner_address) == ("inbound", "")
+    for extra in ({"partner_address": "a:1"}, {"partner_server_name": "x.example"}):
+        with pytest.raises(InvalidFederations):
+            parse_federations(doc2(fed2(link="direct", direction="inbound", **extra)))
+
+
+def test_direction_only_for_direct():
+    for extra in ({"direction": "outbound"}, {"partner_address": "a:1"},
+                  {"link": "hub", "partner_server_name": "x.example"}):
+        with pytest.raises(InvalidFederations):
+            parse_federations(doc2(fed2(**extra)))
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("[::1]:9102", ("::1", 9102)), ("[2001:db8::5]:65535", ("2001:db8::5", 65535)),
+    ("tak.example.org:9102", ("tak.example.org", 9102)), ("10.0.0.5:1", ("10.0.0.5", 1)),
+])
+def test_parse_address_accepts_ipv6_brackets(value, expected):
+    assert parse_address(value) == expected
+
+
+@pytest.mark.parametrize("value", [
+    "", "host", "host:", ":9102", "host:0", "host:65536", "host:abc", "::1:9102", "[::1]",
+    "[::1]9102", "-bad.example:9102", "bad_host:9102", "a b:9102", "[nope]:9102",
+])
+def test_parse_address_rejects_missing_port_and_port_zero(value):
+    with pytest.raises(InvalidFederations):
+        parse_address(value)
+
+
+def test_dump_roundtrip_v2():
+    entries = parse_federations(doc2(
+        fed2("FED-AAAA", link="direct", direction="outbound", partner_address="[::1]:9102",
+             partner_server_name="tak.example.org", partner_groups=["g1"]),
+        fed2("FED-BBBB", link="direct", direction="inbound"),
+        fed2("FED-CCCC")))
+    text = dump_federations(entries)
+    assert json.loads(text)["version"] == 2
+    assert parse_federations(text) == sorted(entries, key=lambda e: e.group)

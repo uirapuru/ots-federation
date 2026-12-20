@@ -116,3 +116,57 @@ def test_snapshot_aliases_only_for_active_groups(tmp_path):
     identity(tmp_path, "FED-AAAA")
     snapshot = watcher(tmp_path).poll()
     assert snapshot.aliases == {"cwiczenia_krasnystaw": "FED-AAAA"}
+
+
+def feds2(*items):
+    return json.dumps({"version": 2, "federations": [{"partner": "nts", **i} for i in items]})
+
+
+def direct(group="FED-AAAA", **extra):
+    return {"group": group, "federation": group.lower(), "link": "direct", "direction": "inbound", **extra}
+
+
+def test_snapshot_direct_reads_partner_ca(tmp_path):
+    write(tmp_path / "config" / "federations.json", feds2(
+        direct("FED-AAAA", partner_groups=["theirs"]),
+        {"group": "FED-BBBB", "federation": "b", "partner_groups": ["hubside"]}))
+    identity(tmp_path, "FED-AAAA")
+    identity(tmp_path, "FED-BBBB")
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "PARTNER CA")
+    snapshot = watcher(tmp_path).poll()
+    peer = snapshot.direct["FED-AAAA"]
+    assert (peer.entry.group, peer.ca_pem) == ("FED-AAAA", b"PARTNER CA")
+    assert snapshot.hub_groups == ["FED-BBBB"]
+    assert snapshot.active == ["FED-AAAA", "FED-BBBB"]
+    # direct partner groups are outgoing labels: never announced to the hub
+    assert snapshot.aliases == {"hubside": "FED-BBBB"}
+
+
+def test_direct_without_partner_ca_is_missing_identity(tmp_path, caplog):
+    write(tmp_path / "config" / "federations.json", feds2(direct("FED-AAAA")))
+    identity(tmp_path, "FED-AAAA")
+    snapshot = watcher(tmp_path).poll()
+    assert snapshot.direct == {}
+    assert snapshot.missing_identity == ["FED-AAAA"]
+    assert snapshot.active == [] and snapshot.missions == []
+    assert "FED-AAAA" in caplog.text
+
+
+def test_direct_with_empty_partner_pem_is_missing_identity(tmp_path):
+    write(tmp_path / "config" / "federations.json", feds2(direct("FED-AAAA")))
+    identity(tmp_path, "FED-AAAA")
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "  \n")
+    snapshot = watcher(tmp_path).poll()
+    assert snapshot.direct == {} and snapshot.missing_identity == ["FED-AAAA"]
+
+
+def test_partner_ca_change_changes_digest(tmp_path):
+    write(tmp_path / "config" / "federations.json", feds2(direct("FED-AAAA")))
+    identity(tmp_path, "FED-AAAA")
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "CA ONE")
+    w = watcher(tmp_path)
+    assert w.poll() is not None
+    assert w.poll() is None
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "CA TWO")
+    snapshot = w.poll()
+    assert snapshot is not None and snapshot.direct["FED-AAAA"].ca_pem == b"CA TWO"

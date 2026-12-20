@@ -133,11 +133,12 @@ class FakeMessage:
         self.nacked = requeue
 
 
-def settings(tmp_path):
-    return Settings(env="alfa", hub_address="hub:9102", hub_server_name="fedhub.test",
-                    cot_ssl_port=30012, rabbit_host="rabbit", rabbit_user="ots",
-                    rabbit_password="tajne", config_dir=tmp_path / "config",
-                    tls_dir=tmp_path / "tls", users_dir=tmp_path / "users")
+def settings(tmp_path, **overrides):
+    values = dict(env="alfa", hub_address="hub:9102", hub_server_name="fedhub.test",
+                  cot_ssl_port=30012, rabbit_host="rabbit", rabbit_user="ots",
+                  rabbit_password="tajne", config_dir=tmp_path / "config",
+                  tls_dir=tmp_path / "tls", users_dir=tmp_path / "users")
+    return Settings(**{**values, **overrides})
 
 
 def make(tmp_path):
@@ -326,13 +327,38 @@ def test_settings_directories_and_admin_username_from_environment():
     assert settings.ots_admin_username == "admin2"
 
 
-@pytest.mark.parametrize("value", [None, "", "  "])
-def test_settings_require_hub_address(value):
-    environ = {k: v for k, v in ENV.items() if k != "FED_HUB_ADDRESS"}
-    if value is not None:
-        environ["FED_HUB_ADDRESS"] = value
+def test_settings_without_hub_is_valid():
+    environ = {k: v for k, v in ENV.items() if k not in ("FED_HUB_ADDRESS", "FED_HUB_SERVER_NAME")}
+    settings = Settings.from_env(environ)
+    assert (settings.hub_address, settings.hub_server_name) == ("", "")
+    assert Settings.from_env({**environ, "FED_HUB_ADDRESS": " ", "FED_HUB_SERVER_NAME": ""}).hub_address == ""
+
+
+def test_settings_hub_address_without_name_fails():
+    environ = {k: v for k, v in ENV.items() if k != "FED_HUB_SERVER_NAME"}
     with pytest.raises(SettingsError):
         Settings.from_env(environ)
+
+
+def test_settings_server_port():
+    assert Settings.from_env(ENV).server_port == 0
+    assert Settings.from_env(ENV).server_bind == "0.0.0.0"
+    assert Settings.from_env({**ENV, "FED_SERVER_PORT": ""}).server_port == 0
+    settings = Settings.from_env({**ENV, "FED_SERVER_PORT": "9103", "FED_SERVER_BIND": "127.0.0.1"})
+    assert (settings.server_port, settings.server_bind) == (9103, "127.0.0.1")
+    for bad in ("abc", "70000", "-1"):
+        with pytest.raises(SettingsError):
+            Settings.from_env({**ENV, "FED_SERVER_PORT": bad})
+
+
+def test_sidecar_without_hub_has_no_hub_link(tmp_path):
+    sidecar = Sidecar(settings(tmp_path, hub_address="", hub_server_name=""), Metrics(),
+                      hub_factory=FakeHub, socket_factory=FakeSocket)
+    assert sidecar.hub is None
+    status = sidecar.status()
+    assert status["hub"]["connected"] is False
+    with pytest.raises(HubUnavailable):
+        asyncio.run(sidecar._send_to_hub(object()))
 
 
 @pytest.mark.parametrize("broken", [{"FED_ENV_NAME": ""}, {"FED_OTS_COT_SSL_PORT": "abc"}])

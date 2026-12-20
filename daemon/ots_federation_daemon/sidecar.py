@@ -86,6 +86,9 @@ class Settings:
     ots_cot_host: str = LOOPBACK
     ots_marti_host: str = LOOPBACK
     ots_api_host: str = LOOPBACK
+    # gRPC server role for partners that dial us; 0 = disabled
+    server_port: int = 0
+    server_bind: str = "0.0.0.0"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "Settings":
@@ -125,14 +128,22 @@ class Settings:
                 raise SettingsError("FED_OTS_ADMIN_PASSWORD_FILE jest pusty")
             return value
 
+        hub_address = (environ.get("FED_HUB_ADDRESS") or "").strip()
+        hub_server_name = (environ.get("FED_HUB_SERVER_NAME") or "").strip()
+        if hub_address and not hub_server_name:
+            raise SettingsError("FED_HUB_ADDRESS requires FED_HUB_SERVER_NAME")
+        server_port = optional_port("FED_SERVER_PORT", 0)
+        if not 0 <= server_port <= 65535:
+            raise SettingsError(f"FED_SERVER_PORT out of range: {server_port}")
         try:
             port = int(need("FED_OTS_COT_SSL_PORT"))
         except ValueError as exc:
             raise SettingsError(f"FED_OTS_COT_SSL_PORT nie jest liczba: {exc}") from exc
         return cls(
             env=need("FED_ENV_NAME"),
-            hub_address=need("FED_HUB_ADDRESS"),
-            hub_server_name=need("FED_HUB_SERVER_NAME"),
+            # "" = no hub (direct links only)
+            hub_address=hub_address,
+            hub_server_name=hub_server_name if hub_address else "",
             cot_ssl_port=port,
             rabbit_host=need("OTS_RABBITMQ_SERVER_ADDRESS"),
             rabbit_user=need("OTS_RABBITMQ_USERNAME"),
@@ -147,6 +158,8 @@ class Settings:
             ots_cot_host=optional_host("FED_OTS_COT_SSL_HOST"),
             ots_marti_host=optional_host("FED_OTS_MARTI_HOST"),
             ots_api_host=optional_host("FED_OTS_API_HOST"),
+            server_port=server_port,
+            server_bind=(environ.get("FED_SERVER_BIND") or "").strip() or "0.0.0.0",
         )
 
 
@@ -184,10 +197,12 @@ class Sidecar:
         # wstrzymanie pobierania po HubUnavailable i po polaczeniu z hubem (czas z clock)
         self._hold_until: float | None = None
         self._flush_after: float | None = None
-        self.hub = hub_factory(address=settings.hub_address, server_name=settings.hub_server_name,
-                               env=settings.env, tls_dir=settings.tls_dir,
-                               on_event=self.router.handle_incoming, on_rol=self._on_rol,
-                               on_state=self._on_hub_state)
+        self.hub = (hub_factory(address=settings.hub_address,
+                                server_name=settings.hub_server_name,
+                                env=settings.env, tls_dir=settings.tls_dir,
+                                on_event=self.router.handle_incoming, on_rol=self._on_rol,
+                                on_state=self._on_hub_state)
+                    if settings.hub_address else None)
         self._socket_entries: dict[str, tuple[object, asyncio.Task]] = {}
         self._pipes: dict[str, OutgoingPipe] = {}
         self._channel = None
@@ -215,9 +230,10 @@ class Sidecar:
         return dict(self._mission_pipes)
 
     async def run(self, stop: asyncio.Event) -> None:
-        tasks = [asyncio.create_task(self.hub.run()),
-                 asyncio.create_task(self._rabbit_loop(stop)),
+        tasks = [asyncio.create_task(self._rabbit_loop(stop)),
                  asyncio.create_task(self._state_loop())]
+        if self.hub is not None:
+            tasks.insert(0, asyncio.create_task(self.hub.run()))
         refresh_task = asyncio.create_task(self._refresh_loop(stop))
         try:
             while not stop.is_set():
@@ -288,7 +304,8 @@ class Sidecar:
         tls_changed = self._tls_digest is not None and snapshot.tls_digest != self._tls_digest
         self._tls_digest = snapshot.tls_digest
         # Hub dostaje tez nazwy grup partnera: do nas wysyla zdarzenia z tymi nazwami.
-        self.hub.configure([*wanted, *snapshot.aliases], reconnect=tls_changed)
+        if self.hub is not None:
+            self.hub.configure([*wanted, *snapshot.aliases], reconnect=tls_changed)
         self._state_dirty.set()
 
     async def open_rabbit(self):
@@ -310,7 +327,7 @@ class Sidecar:
         return connection
 
     async def sync_consumers(self) -> None:
-        connected = self.hub.connected
+        connected = self.hub.connected if self.hub is not None else False
         self._metrics.hub_connected.set(1 if connected else 0)
         now = self._clock()
         held = ((self._hold_until is not None and now < self._hold_until)
@@ -346,7 +363,10 @@ class Sidecar:
         """Tresc GET /status (spec 2026-12-10, "Sidecar 0.3.5"); certyfikaty czytane za kazdym razem."""
         settings = self._settings
         hub_state = getattr(self.hub, "status", None)
-        hub = hub_state() if callable(hub_state) else {"connected": bool(self.hub.connected)}
+        if self.hub is None:
+            hub = {"connected": False}
+        else:
+            hub = hub_state() if callable(hub_state) else {"connected": bool(self.hub.connected)}
         snapshot = self._snapshot
         entries = snapshot.entries if snapshot is not None else ()
         identities = snapshot.identities if snapshot is not None else {}
@@ -375,6 +395,9 @@ class Sidecar:
     async def probe(self) -> dict:
         """Tresc POST /probe: uzgodnienie TLS z hubem tym samym certyfikatem co hub_link."""
         settings = self._settings
+        if self.hub is None:
+            return {"ok": False, "ms": None, "error": "no hub configured",
+                    "peerSubject": None, "peerNotAfter": None}
         return await probe_hub(settings.hub_address, settings.hub_server_name, settings.tls_dir)
 
     async def on_outgoing(self, group: str, message) -> None:
@@ -477,9 +500,13 @@ class Sidecar:
         self._state_dirty.set()
 
     async def _send_to_hub(self, event) -> None:
+        if self.hub is None:
+            raise HubUnavailable("no hub configured")
         await self.hub.send(event)
 
     async def _send_rol_to_hub(self, program: fig_pb2.ROL) -> None:
+        if self.hub is None:
+            raise HubUnavailable("no hub configured")
         await self.hub.send_rol(program)
 
     async def _on_rol(self, program: fig_pb2.ROL) -> None:
