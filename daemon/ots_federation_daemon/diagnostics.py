@@ -6,7 +6,8 @@ domyslnie 9110, 0 wylacza). Czyta go kontener ots tego samego poda. Trasy:
 - GET /status - stan huba, grup i certyfikatow (certyfikaty czytane przy
   kazdym zadaniu; blad odczytu daje wpis z polem error),
 - GET /drops?limit=N - ostatnie odrzucenia z bufora pierscieniowego,
-- POST /probe - proba uzgodnienia TLS z hubem (najwyzej jedna naraz).
+- POST /probe - proba uzgodnienia TLS z hubem (najwyzej jedna naraz);
+  POST /probe?group=FED-XXXX probes the partner of an outbound direct federation.
 
 HTTP jest celowo minimalny: jedno zadanie na polaczenie, bez ciala zadania,
 naglowki do MAX_REQUEST_BYTES, odpowiedz zawsze JSON z Connection: close.
@@ -30,6 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qs, urlsplit
+
+from ots_federation_daemon.peer_name import discover_server_name
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +238,28 @@ async def probe_hub(address: str, server_name: str, tls_dir: Path, *,
     return result
 
 
+async def probe_direct(address: str, root_ca: bytes, tls_dir: Path, *,
+                       timeout: float = PROBE_TIMEOUT_S) -> dict:
+    """TLS handshake with a direct partner as the outbound link makes it: client
+    identity tls.crt/tls.key, trust = the pinned partner CA bundle, name read from
+    the verified certificate (peer_name.discover_server_name)."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result: dict = {"ok": False, "ms": None, "error": None, "peerSubject": None,
+                    "peerNotAfter": None, "serverName": None}
+    try:
+        host, port = split_address(address)
+        tls_dir = Path(tls_dir)
+        name = await discover_server_name(host, port, root_ca, (tls_dir / "tls.crt").read_bytes(),
+                                          (tls_dir / "tls.key").read_bytes(), timeout=timeout)
+        result["ms"] = round((loop.time() - started) * 1000, 1)
+        result["ok"] = True
+        result["serverName"] = clip(name)
+    except Exception as exc:
+        result["error"] = clip(f"{type(exc).__name__}: {exc}")
+    return result
+
+
 # --- serwer HTTP ---
 
 REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed",
@@ -307,7 +332,7 @@ class DiagServer:
             if name.strip().lower() == "transfer-encoding":
                 return 413, {"error": "trasy diagnostyki nie przyjmuja tresci"}
         url = urlsplit(target)
-        return await self._route(method, url.path, parse_qs(url.query))
+        return await self._route(method, url.path, parse_qs(url.query, keep_blank_values=True))
 
     async def _route(self, method: str, path: str, query: Mapping[str, list[str]]) -> tuple[int, dict]:
         routes = {"/status": "GET", "/drops": "GET", "/probe": "POST"}
@@ -319,16 +344,21 @@ class DiagServer:
             if path == "/status":
                 return 200, self._status()
             if path == "/drops":
-                raw = (query.get("limit") or [str(DEFAULT_DROPS_LIMIT)])[0]
+                raw = (query.get("limit") or [""])[0] or str(DEFAULT_DROPS_LIMIT)
                 try:
                     limit = int(raw)
                 except ValueError:
                     return 400, {"error": "limit nie jest liczba"}
                 return 200, {"drops": self._drops.latest(max(1, min(limit, DROP_LOG_SIZE)))}
+            group = query.get("group")
+            if group is not None and not group[0].strip():
+                return 400, {"error": "group is empty"}
             if self._probe_lock.locked():
                 return 429, {"error": "proba juz trwa"}
             async with self._probe_lock:
-                return 200, await self._probe()
+                if group is None:
+                    return 200, await self._probe()
+                return 200, await self._probe(group[0].strip())
         except Exception as exc:
             logger.exception("Blad trasy diagnostyki %s", path)
             return 500, {"error": clip(f"{type(exc).__name__}: {exc}")}
@@ -368,4 +398,4 @@ def diag_host(environ: Mapping[str, str]) -> str:
 
 
 __all__ = ["DIAG_PORT", "DropLog", "DiagServer", "certificates", "certificate_info", "diag_host", "diag_port",
-           "drop_context", "event_details", "iso", "note", "probe_hub", "root_details"]
+           "drop_context", "event_details", "iso", "note", "probe_direct", "probe_hub", "root_details"]

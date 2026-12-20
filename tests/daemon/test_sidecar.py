@@ -1210,3 +1210,472 @@ def test_status_lists_links(tmp_path):
         assert links["FED-EEEE"] == {"kind": "outbound", "connected": False, "address": "partner:9102"}
 
     asyncio.run(scenario())
+
+
+# --- stage 2: direct links and the server role ---
+
+class FakeOutboundLink:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.kind = kwargs.get("kind")
+        self.connected = False
+        self.configured = []
+        self.started = False
+        self.cancelled = False
+        self.sent = []
+
+    def configure(self, groups, *, reconnect=False):
+        self.configured.append(sorted(set(groups)))
+
+    async def run(self):
+        self.started = True
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+    async def send(self, event):
+        self.sent.append(event)
+
+    async def send_rol(self, program):
+        self.sent.append(program)
+
+    def status(self):
+        return {"address": self.kwargs["address"]}
+
+
+class DirectFactory:
+    def __init__(self):
+        self.links = []
+
+    def __call__(self, **kwargs):
+        link = FakeOutboundLink(**kwargs)
+        self.links.append(link)
+        return link
+
+
+class FakeSession:
+    kind = "inbound"
+
+    def __init__(self, group):
+        self.group = group
+        self.connected = True
+
+    async def send(self, event):
+        pass
+
+    async def send_rol(self, program):
+        pass
+
+    def status(self):
+        return {"peer": "ipv4:10.0.0.9:5000"}
+
+
+class FakeServer:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.started = False
+        self.stopped = False
+        self.sessions = {}
+        self.refreshed = 0
+        self.fail = None
+
+    async def start(self):
+        self.kwargs["identity"]()
+        if self.fail is not None:
+            raise self.fail
+        self.started = True
+
+    async def stop(self):
+        self.stopped = True
+
+    def session(self, group):
+        return self.sessions.get(group)
+
+    def refresh(self):
+        self.refreshed += 1
+
+
+class ServerFactory:
+    def __init__(self, fail=None):
+        self.servers = []
+        self.fail = fail
+
+    def __call__(self, **kwargs):
+        server = FakeServer(**kwargs)
+        server.fail = self.fail
+        self.servers.append(server)
+        return server
+
+
+def fed_snapshot(tmp_path, hub=(), outbound=None, inbound=None):
+    """outbound: group -> (address, ca_pem[, server_name]); inbound: group -> ca_pem."""
+    outbound, inbound = outbound or {}, inbound or {}
+    entries = tuple(FederationEntry(g, g.lower(), "nts", Scope(groups=("x",))) for g in hub)
+    for group, spec in outbound.items():
+        address, _, *rest = spec
+        entries += (FederationEntry(group, group.lower(), "nts", Scope(groups=("x",)),
+                                    partner_groups=("p_" + group,), link="direct", direction="outbound",
+                                    partner_address=address, partner_server_name=rest[0] if rest else ""),)
+    for group in inbound:
+        entries += (FederationEntry(group, group.lower(), "nts", Scope(groups=("x",)),
+                                    partner_groups=("p_" + group,), link="direct", direction="inbound"),)
+    identities = {e.group: GroupIdentity(tmp_path / f"{e.group}.pem", tmp_path / f"{e.group}.key",
+                                         tmp_path / "ca.pem") for e in entries}
+    cas = {**{g: spec[1] for g, spec in outbound.items()}, **inbound}
+    peers = {e.group: DirectPeer(e, cas[e.group]) for e in entries if e.link == "direct"}
+    return Snapshot(entries, identities, "t1", peers)
+
+
+def write_client_tls(tmp_path, crt=b"CRT1", key=b"KEY1"):
+    tls = tmp_path / "tls"
+    tls.mkdir(parents=True, exist_ok=True)
+    (tls / "tls.crt").write_bytes(crt)
+    (tls / "tls.key").write_bytes(key)
+    return tls
+
+
+def write_server_identity(tmp_path, crt=b"SCRT", key=b"SKEY"):
+    tls = tmp_path / "tls"
+    tls.mkdir(parents=True, exist_ok=True)
+    (tls / "server.crt").write_bytes(crt)
+    (tls / "server.key").write_bytes(key)
+
+
+def make_direct(tmp_path, *, server_port=0, server_factory=None, **overrides):
+    directs = DirectFactory()
+    servers = server_factory or ServerFactory()
+    sidecar = Sidecar(settings(tmp_path, server_port=server_port, **overrides), Metrics(),
+                      hub_factory=FakeHub, socket_factory=FakeSocket,
+                      direct_factory=directs, server_factory=servers)
+    return sidecar, directs, servers
+
+
+def test_outbound_direct_link_created_and_registered(tmp_path):
+    from ots_federation_daemon.hub_link import TlsFiles
+
+    async def scenario():
+        write_client_tls(tmp_path)
+        sidecar, directs, servers = make_direct(tmp_path, server_port=9001)
+        write_server_identity(tmp_path)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        await asyncio.sleep(0)
+        [link] = directs.links
+        assert sidecar.links.get("FED-DDDD") is link
+        assert link.kwargs["address"] == "partner.example:9102"
+        assert link.kwargs["server_name"] == ""
+        assert link.kwargs["kind"] == "outbound"
+        assert link.kwargs["env"] == "alfa"
+        assert link.kwargs["tls"] == TlsFiles(b"CA1", b"CRT1", b"KEY1")
+        assert link.configured[-1] == ["FED-DDDD", "p_FED-DDDD"]
+        assert link.started
+        # events of the link are bound to its group
+        seen = []
+
+        async def spy(event, *, group=None):
+            seen.append(group)
+
+        sidecar.router.handle_incoming = spy
+        await link.kwargs["on_event"](fig_pb2.FederatedEvent())
+        assert seen == ["FED-DDDD"]
+        rols = []
+
+        async def rol_spy(program, *, group=None):
+            rols.append(group)
+
+        sidecar.bridge.handle_rol = rol_spy
+        await link.kwargs["on_rol"](fig_pb2.ROL())
+        assert rols == ["FED-DDDD"]
+        # an outbound federation is never offered to the server as an inbound partner
+        await sidecar.ensure_server()
+        assert dict(servers.servers[0].kwargs["partners"]()) == {}
+        # the same snapshot again keeps the link
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        assert directs.links == [link] and not link.cancelled
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_outbound_link_state_follows_flush_hold(tmp_path):
+    async def scenario():
+        write_client_tls(tmp_path)
+        sidecar, directs, _ = make_direct(tmp_path)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        [link] = directs.links
+        link.connected = True
+        link.kwargs["on_state"](True)
+        assert "FED-DDDD" in sidecar._flush_after
+        link.connected = False
+        link.kwargs["on_state"](False)
+        assert "FED-DDDD" not in sidecar._flush_after
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_outbound_link_rebuilt_on_address_change(tmp_path):
+    async def scenario():
+        write_client_tls(tmp_path)
+        sidecar, directs, _ = make_direct(tmp_path)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        await asyncio.sleep(0)
+        old = directs.links[0]
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("10.0.0.7:9102", b"CA1")}))
+        await asyncio.sleep(0)
+        assert old.cancelled
+        new = directs.links[-1]
+        assert new is not old and new.kwargs["address"] == "10.0.0.7:9102"
+        assert sidecar.links.get("FED-DDDD") is new and new.started
+        # a late state change of the old link does not touch the group
+        sidecar._flush_after["FED-DDDD"] = 1.0
+        old.kwargs["on_state"](False)
+        assert sidecar._flush_after["FED-DDDD"] == 1.0
+        # server name change rebuilds too
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("10.0.0.7:9102", b"CA1", "tak.example")}))
+        assert directs.links[-1].kwargs["server_name"] == "tak.example" and len(directs.links) == 3
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_outbound_link_rebuilt_on_ca_change(tmp_path):
+    async def scenario():
+        write_client_tls(tmp_path)
+        sidecar, directs, _ = make_direct(tmp_path)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        await asyncio.sleep(0)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA2")}))
+        await asyncio.sleep(0)
+        assert len(directs.links) == 2 and directs.links[0].cancelled
+        assert directs.links[1].kwargs["tls"].root_ca == b"CA2"
+        # a new client identity also rebuilds the link
+        write_client_tls(tmp_path, crt=b"CRT2")
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA2")}))
+        assert len(directs.links) == 3 and directs.links[2].kwargs["tls"].cert_chain == b"CRT2"
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_outbound_link_waits_for_client_identity(tmp_path, caplog):
+    async def scenario():
+        sidecar, directs, _ = make_direct(tmp_path)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        assert directs.links == [] and sidecar.links.get("FED-DDDD") is None
+        assert "tls.crt" in caplog.text
+        write_client_tls(tmp_path)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        assert len(directs.links) == 1
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_removed_direct_federation_closes_link(tmp_path):
+    async def scenario():
+        write_client_tls(tmp_path)
+        sidecar, directs, _ = make_direct(tmp_path)
+        await sidecar.apply(fed_snapshot(tmp_path, hub=("FED-AAAA",),
+                                         outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        await asyncio.sleep(0)
+        link = directs.links[0]
+        await sidecar.apply(fed_snapshot(tmp_path, hub=("FED-AAAA",)))
+        assert link.cancelled
+        assert sidecar.links.get("FED-DDDD") is None
+        assert sidecar.links.get("FED-AAAA") is sidecar.hub
+        assert sidecar.router._direct_labels == {}
+        # outbound turned inbound: the client goes away as well
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-DDDD": ("partner.example:9102", b"CA1")}))
+        await asyncio.sleep(0)
+        await sidecar.apply(fed_snapshot(tmp_path, inbound={"FED-DDDD": b"CA1"}))
+        assert directs.links[-1].cancelled and sidecar.links.get("FED-DDDD") is None
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_inbound_session_registers_link(tmp_path):
+    from ots_federation_daemon.server import InboundPeer
+
+    async def scenario():
+        write_server_identity(tmp_path)
+        sidecar, _, servers = make_direct(tmp_path, server_port=9001)
+        await sidecar.apply(fed_snapshot(tmp_path, inbound={"FED-EEEE": b"CAE"}))
+        await sidecar.ensure_server()
+        [server] = servers.servers
+        assert server.started
+        assert server.kwargs["port"] == 9001 and server.kwargs["bind"] == "0.0.0.0"
+        assert server.kwargs["env"] == "alfa"
+        assert server.kwargs["identity"]() == (b"SCRT", b"SKEY")
+        assert dict(server.kwargs["partners"]()) == {
+            "FED-EEEE": InboundPeer("FED-EEEE", b"CAE", ("p_FED-EEEE",))}
+        assert sidecar.links.get("FED-EEEE") is None
+        first = server.sessions["FED-EEEE"] = FakeSession("FED-EEEE")
+        server.kwargs["on_state"]("FED-EEEE", True)
+        assert sidecar.links.get("FED-EEEE") is first
+        assert "FED-EEEE" in sidecar._flush_after
+        # the partner restarted: the newer session replaces the old one
+        second = server.sessions["FED-EEEE"] = FakeSession("FED-EEEE")
+        server.kwargs["on_state"]("FED-EEEE", True)
+        assert sidecar.links.get("FED-EEEE") is second
+        assert sidecar.status()["links"]["FED-EEEE"]["kind"] == "inbound"
+        # events and ROL from the server are bound to the group
+        seen = []
+
+        async def spy(event, *, group=None):
+            seen.append(group)
+
+        sidecar.router.handle_incoming = spy
+        await server.kwargs["on_event"]("FED-EEEE", fig_pb2.FederatedEvent())
+        assert seen == ["FED-EEEE"]
+        del server.sessions["FED-EEEE"]
+        server.kwargs["on_state"]("FED-EEEE", False)
+        assert sidecar.links.get("FED-EEEE") is None
+        # a session of a group that is not an inbound federation is never registered
+        server.sessions["FED-ZZZZ"] = FakeSession("FED-ZZZZ")
+        server.kwargs["on_state"]("FED-ZZZZ", True)
+        assert sidecar.links.get("FED-ZZZZ") is None
+        # removing the federation refreshes the server and its partners
+        refreshed = server.refreshed
+        await sidecar.apply(fed_snapshot(tmp_path))
+        assert dict(server.kwargs["partners"]()) == {} and server.refreshed > refreshed
+        await sidecar.close()
+        assert server.stopped
+
+    asyncio.run(scenario())
+
+
+def test_server_not_started_without_identity_then_started(tmp_path, caplog):
+    async def scenario():
+        sidecar, _, servers = make_direct(tmp_path, server_port=9001)
+        await sidecar.ensure_server()
+        assert servers.servers == []
+        assert "server.crt" in caplog.text
+        write_server_identity(tmp_path)
+        await sidecar.ensure_server()
+        assert len(servers.servers) == 1 and servers.servers[0].started
+        await sidecar.ensure_server()
+        assert len(servers.servers) == 1
+        # a new certificate is served at the next handshake, without a restart
+        write_server_identity(tmp_path, crt=b"SCRT2")
+        await sidecar.apply(fed_snapshot(tmp_path))
+        assert servers.servers[0].kwargs["identity"]() == (b"SCRT2", b"SKEY")
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_server_start_failure_is_retried(tmp_path, caplog):
+    async def scenario():
+        write_server_identity(tmp_path)
+        servers = ServerFactory(fail=RuntimeError("port taken"))
+        sidecar, _, _ = make_direct(tmp_path, server_port=9001, server_factory=servers)
+        await sidecar.ensure_server()
+        assert "port taken" in caplog.text and not servers.servers[0].started
+        servers.fail = None
+        await sidecar.ensure_server()
+        assert len(servers.servers) == 2 and servers.servers[1].started
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_server_disabled_without_port(tmp_path):
+    async def scenario():
+        write_server_identity(tmp_path)
+        sidecar, _, servers = make_direct(tmp_path)
+        await sidecar.ensure_server()
+        assert servers.servers == []
+
+    asyncio.run(scenario())
+
+
+def test_hub_and_direct_together(tmp_path):
+    async def scenario():
+        write_client_tls(tmp_path)
+        write_server_identity(tmp_path)
+        sidecar, directs, servers = make_direct(tmp_path, server_port=9001)
+        await sidecar.apply(fed_snapshot(tmp_path, hub=("FED-AAAA",),
+                                         outbound={"FED-DDDD": ("partner.example:9102", b"CA1")},
+                                         inbound={"FED-EEEE": b"CAE"}))
+        await sidecar.ensure_server()
+        assert sidecar.hub.configured[-1] == (["FED-AAAA"], False)
+        assert sidecar.links.get("FED-AAAA") is sidecar.hub
+        assert sidecar.links.get("FED-DDDD") is directs.links[0]
+        assert sidecar.links.get("FED-EEEE") is None
+        assert set(servers.servers[0].kwargs["partners"]()) == {"FED-EEEE"}
+        assert sidecar.router._direct_labels == {"FED-DDDD": ("p_FED-DDDD",), "FED-EEEE": ("p_FED-EEEE",)}
+        links = sidecar.status()["links"]
+        assert links["FED-AAAA"]["kind"] == "hub"
+        assert links["FED-DDDD"]["kind"] == "outbound"
+        assert links["FED-EEEE"] == {"kind": "inbound", "connected": False}
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_probe_direct_group(tmp_path):
+    from tests.daemon.tls_material import peer_material
+
+    async def scenario():
+        material = peer_material("takserver", ("peer.example",))
+        write_client_tls(tmp_path, crt=(material.client.cert_pem + material.client_ca.cert_pem).encode(),
+                         key=material.client.key_pem.encode())
+        server, port, _ = await start_fake_hub(material)
+        sidecar, _, _ = make_direct(tmp_path)
+        try:
+            await sidecar.apply(fed_snapshot(
+                tmp_path, outbound={"FED-DDDD": (f"127.0.0.1:{port}", material.hub_ca.cert_pem.encode())},
+                inbound={"FED-EEEE": b"CAE"}))
+            result = await sidecar.probe("FED-DDDD")
+            assert result["ok"] is True and result["error"] is None
+            assert result["serverName"] == "peer.example" and result["ms"] >= 0
+            unknown = await sidecar.probe("FED-ZZZZ")
+            assert unknown["ok"] is False and "FED-ZZZZ" in unknown["error"]
+            inbound = await sidecar.probe("FED-EEEE")
+            assert inbound["ok"] is False
+        finally:
+            await sidecar.close()
+            await server.stop(0)
+        # a partner whose CA is not the pinned one fails the probe
+        server, port, _ = await start_fake_hub(material)
+        sidecar, _, _ = make_direct(tmp_path)
+        try:
+            await sidecar.apply(fed_snapshot(
+                tmp_path, outbound={"FED-DDDD": (f"127.0.0.1:{port}", hub_material().hub_ca.cert_pem.encode())}))
+            result = await sidecar.probe("FED-DDDD")
+            assert result["ok"] is False and "untrusted" in result["error"]
+        finally:
+            await sidecar.close()
+            await server.stop(0)
+
+    asyncio.run(scenario())
+
+
+def test_rol_unsupported_on_mission_queue_is_dropped_and_acked(tmp_path):
+    from ots_federation_daemon.links import RolUnsupported
+
+    async def scenario():
+        sidecar, _ = mission_sidecar(tmp_path)
+
+        async def unsupported(group, body):
+            raise RolUnsupported("no ClientROLStream")
+
+        sidecar.router.handle_mission_outgoing = unsupported
+        message = FakeMessage(b"{}", exchange="missions")
+        await sidecar.on_mission_message("FED-AAAA", message)
+        assert message.acked and message.nacked is None
+        assert "FED-AAAA" not in sidecar._hold_until
+        assert value(sidecar, "fed_sidecar_dropped_total", group="-", reason="rol_unsupported") == 1
+
+        async def unsupported_out(group, body, **kwargs):
+            raise RolUnsupported("no ClientROLStream")
+
+        sidecar.router.handle_outgoing = unsupported_out
+        message = FakeMessage(local_body())
+        await sidecar.on_outgoing("FED-AAAA", message)
+        assert message.acked and "FED-AAAA" not in sidecar._hold_until
+
+    asyncio.run(scenario())

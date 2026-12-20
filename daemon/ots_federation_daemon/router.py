@@ -66,7 +66,7 @@ from ots_federation_daemon.filters import (
     incoming_groups, foreign_destinations, incoming_membership_verdict, outgoing_verdict,
 )
 from ots_federation_daemon.diagnostics import drop_context, event_details, note, root_details
-from ots_federation_daemon.links import LinkUnavailable
+from ots_federation_daemon.links import LinkUnavailable, RolUnsupported
 from ots_federation_daemon.metrics import UNKNOWN_GROUP, Metrics
 from ots_federation_daemon.missions import MissionBridge
 from ots_federation_daemon.federations import Scope
@@ -281,6 +281,8 @@ class Router:
                                         source_group=source_group)
         except LinkUnavailable:
             raise
+        except RolUnsupported:
+            return self._drop(group, "rol_unsupported")
         except ConversionError as exc:
             logger.warning("Nie moge zamienic wiadomosci z kolejki grupy %s: %s", group, exc)
             return self._drop(group, "convert")
@@ -366,6 +368,8 @@ class Router:
             return await self._outgoing_mission_object(group, directory, bridge, sender, root)
         except LinkUnavailable:
             raise
+        except RolUnsupported:
+            return self._drop(group, "rol_unsupported")
         except Exception:
             logger.exception("Nieoczekiwany blad przy wiadomosci misji grupy %s", group)
             return self._drop(group, "internal")

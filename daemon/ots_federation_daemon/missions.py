@@ -22,7 +22,7 @@ from ots_federation_daemon.config import GroupIdentity
 from ots_federation_daemon.federations import Scope
 from ots_federation_daemon.filters import has_own_provenance, incoming_groups
 from ots_federation_daemon.convert import INCOMING_MAX_HOPS, MAX_HOPS, ConversionError, cot_millis
-from ots_federation_daemon.links import LinkUnavailable
+from ots_federation_daemon.links import LinkUnavailable, RolUnsupported
 from ots_federation_daemon.marti import MartiClient, MartiError, OtsAdminClient
 from ots_federation_daemon.diagnostics import drop_context, event_details, root_details
 from ots_federation_daemon.metrics import UNKNOWN_GROUP, Metrics
@@ -289,6 +289,10 @@ class MissionBridge:
             return await self._outgoing(group, state, sender, root)
         except LinkUnavailable:
             raise
+        except RolUnsupported as exc:
+            # the partner cannot take ROL at all: count it and ack, never hold the group
+            logger.info("Group %s: link carries no ROL, mission change dropped: %s", group, exc)
+            return self._drop(group, "rol_unsupported")
         except MartiError as exc:
             logger.warning("Grupa %s: OTS odmowil przy zdarzeniu misji: %s", group, exc)
             return self._drop(group, "marti")
@@ -454,6 +458,11 @@ class MissionBridge:
                     # bez huba lista wroci przy nastepnym odswiezeniu
                     state.records.pop(name, None)
                     return
+                except RolUnsupported as exc:
+                    # The record stays: the partner cannot take ROL, so the next refresh
+                    # does not retry (and count) the same mission again.
+                    logger.info("Group %s: link carries no ROL, mission %s not sent: %s", group, name, exc)
+                    self._metrics.drop(group, "rol_unsupported", direction="out")
                 except Exception:
                     logger.exception("Grupa %s: nie moge wyslac misji %s z listy", group, name)
                     state.records.pop(name, None)

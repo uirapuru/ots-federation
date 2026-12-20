@@ -10,7 +10,7 @@ from ots_federation_daemon.proto import fig_pb2
 from ots_federation_daemon import diagnostics
 from ots_federation_daemon import main as sidecar_main
 from ots_federation_daemon.diagnostics import (
-    DROP_LOG_SIZE, DiagServer, DropLog, certificates, diag_port, drop_context, probe_hub,
+    DROP_LOG_SIZE, DiagServer, DropLog, certificates, diag_port, drop_context, probe_direct, probe_hub,
 )
 from ots_federation_daemon.federations import FederationEntry, Scope
 from ots_federation_daemon.config import GroupIdentity, Snapshot
@@ -542,3 +542,42 @@ def test_main_binds_diagnostics_and_metrics_to_diag_host(monkeypatch, environ, h
     asyncio.run(scenario())
     assert served == [(9998, host)]
     assert started == [host]
+
+
+def test_probe_route_passes_direct_group(served):
+    calls = []
+
+    async def probe(group=None):
+        calls.append(group)
+        return {"ok": True, "ms": 1.0, "error": None, "peerSubject": None, "peerNotAfter": None}
+
+    async def scenario(port, _):
+        return (await http(port, request("POST", "/probe?group=FED-DDDD")),
+                await http(port, request("POST", "/probe")),
+                await http(port, request("POST", "/probe?group=")))
+
+    direct, hub, empty = served(scenario, probe=probe)
+    assert direct[0] == hub[0] == 200
+    assert empty[0] == 400
+    assert calls == ["FED-DDDD", None]
+
+
+def test_probe_direct_handshakes_with_pinned_ca(tmp_path):
+    from tests.daemon.tls_material import peer_material
+
+    async def scenario():
+        material = peer_material("takserver", ("peer.example",))
+        tls = write_sidecar_tls(tmp_path / "tls", material)
+        server, port, _ = await start_fake_hub(material)
+        try:
+            good = await probe_direct(f"127.0.0.1:{port}", material.hub_ca.cert_pem.encode(), tls)
+            bad = await probe_direct(f"127.0.0.1:{port}", hub_material().hub_ca.cert_pem.encode(), tls)
+        finally:
+            await server.stop(0)
+        refused = await probe_direct(f"127.0.0.1:{free_port()}", material.hub_ca.cert_pem.encode(), tls)
+        return good, bad, refused
+
+    good, bad, refused = asyncio.run(scenario())
+    assert good["ok"] is True and good["serverName"] == "peer.example" and good["ms"] >= 0
+    assert bad["ok"] is False and "untrusted" in bad["error"] and bad["ms"] is None
+    assert refused["ok"] is False and refused["error"]

@@ -1037,3 +1037,25 @@ def test_outgoing_rol_to_direct_group_carries_labels():
     assert h.event(GROUP, "OTS-NODE", mission_event("t-x-m-n", "op-1")) is None
     assert h.sent_groups == [GROUP]
     assert list(h.sent[0].federateGroups) == [GROUP, "partner_out"]
+
+
+def test_rol_unsupported_link_drops_mission_event_without_raising():
+    from ots_federation_daemon.links import RolUnsupported
+    h = Harness()
+    h.marti.missions["op-1"] = {"name": "op-1", "guid": "g", "creatorUid": "A", "passwordProtected": False}
+    h.hub_error = RolUnsupported("no ClientROLStream")
+    assert h.event(GROUP, "OTS-NODE", mission_event("t-x-m-n", "op-1")) == "rol_unsupported"
+    assert h.value("fed_sidecar_dropped_total", group=GROUP, reason="rol_unsupported") == 1
+    assert h.metrics.drops.latest(1)[0]["direction"] == "out"
+
+
+def test_refresh_with_rol_unsupported_link_counts_one_drop():
+    from ots_federation_daemon.links import RolUnsupported
+    h = Harness()
+    h.marti.missions["op-1"] = {"name": "op-1", "guid": "g1", "creatorUid": "A", "passwordProtected": False,
+                                "description": "", "tool": "public"}
+    h.hub_error = RolUnsupported("no ClientROLStream")
+    asyncio.run(h.bridge.refresh())
+    asyncio.run(h.bridge.refresh())
+    assert h.value("fed_sidecar_dropped_total", group=GROUP, reason="rol_unsupported") == 1
+    assert h.metrics.drops.latest(1)[0]["direction"] == "out"
