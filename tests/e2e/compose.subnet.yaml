@@ -1,0 +1,8 @@
+# Only for run_direct.sh: a fixed subnet for the default network of one Compose project.
+# run_direct.sh starts five networks at once; a host with many Docker networks may have no free
+# address pool left ("all predefined address pools have been fully subnetted").
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${E2E_SUBNET:?}"

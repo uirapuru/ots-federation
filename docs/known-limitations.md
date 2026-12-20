@@ -48,6 +48,17 @@ Na ten czas składają się:
 - 30 s przerwy w wysyłce po połączeniu. Demon czeka, aż partner też połączy się z hubem,
   i dopiero wtedy wysyła zaległe wiadomości. Czas ustawia stała `FLUSH_HOLD_S` w kodzie demona.
 
+## Nowy widz widzi dane partnera dopiero po ponownym połączeniu
+
+OTS 1.8.3 ustala grupy urządzenia (ATAK) raz, przy jego pierwszym zdarzeniu po połączeniu.
+Konto dodane do widzów federacji, gdy jego urządzenie jest już połączone, nie dostaje danych
+partnera. Dane przychodzą po ponownym połączeniu urządzenia z OTS. Próba etapu 2 łączy więc
+konto `alfa` ponownie po założeniu każdej nowej federacji.
+
+Nowe połączenie otwórz dopiero wtedy, gdy OTS odnotował rozłączenie starego. W próbie OTS
+zamknął nowe połączenie z tym samym UID 2–3 s po tym, jak odnotował rozłączenie starego,
+jeśli nowe było już wtedy otwarte.
+
 ## Dwie strony jednej federacji muszą mieć tę samą grupę
 
 Do czasu zaproszeń (etap 3) administrator drugiego serwera wpisuje przy zakładaniu federacji
@@ -96,6 +107,29 @@ API OTS dalej pokazuje `connected: True`. Połączenie nie wraca, dopóki admini
 nie zrestartuje OTS albo nie przełączy (wyłączy i włączy) połączenia federacji. Przy krótkim
 restarcie (kilka sekund) OTS łączy się sam. Po stronie TAK Servera nie ma tego problemu:
 łączy się ponownie co `reconnectInterval`, także po przerwie 45 s.
+
+### OTS 1.8.3 nie ponawia połączenia po nieudanym pierwszym uzgodnieniu TLS
+
+Gdy pierwsze połączenie `fed_daemon` OTS 1.8.3 kończy się błędem TLS, proces `fed_daemon` się
+kończy i nie próbuje ponownie. Tak się dzieje, gdy administrator OTS włączy połączenie, zanim
+nasz demon wczyta nową federację przychodzącą. Demon czyta zmiany co 5 s. Próba z 20 XII 2026
+(`tests/e2e/run_direct.sh`) pokazała w dzienniku demona `CERTIFICATE_VERIFY_FAILED`, a w OTS
+`Federation connection ofd-a is shutting down...` bez kolejnych prób.
+
+Kolejność dla administratorów:
+
+1. Załóż federację przychodzącą na ekranie wtyczki.
+2. Poczekaj, aż federacja pojawi się w diagnostyce wtyczki (najwyżej 5 s).
+3. Dopiero wtedy administrator OTS włącza połączenie.
+
+Jeśli połączenie nie wstało, administrator OTS wyłącza je i włącza ponownie.
+
+### Jedno odrzucone zdarzenie na początku sesji TAK Servera
+
+TAK Server, który łączy się do naszej roli serwera, wysyła na początku sesji jedno zdarzenie bez
+treści CoT. Demon je odrzuca z powodem `convert` (w dzienniku: „zdarzenie bez GeoEvent”), więc
+na liście odrzuceń federacji widać jeden wpis bez typu i UID. W próbie z 20 XII 2026 wpis pojawił
+się raz na sesję, a wszystkie pozycje przeszły (5 z 5).
 
 ### TAK Server nic nie wysyła bez grup federacji
 

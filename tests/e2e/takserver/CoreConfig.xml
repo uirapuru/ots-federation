@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Minimal TAK Server 5.8 configuration for run_direct.sh: TLS CoT on 8089, REST on 8443,
+     federation v2 on 9001 (v1 off). Test-only passwords. run_direct.sh copies this file into
+     the work dir and makes it writable, because TAK Server writes REST changes back into it. -->
+<Configuration xmlns="http://bbn.com/marti/xml/config">
+    <network multicastTTL="5" esyncEnableCache="1" tomcatMaxPool="300">
+        <input _name="stdssl" protocol="tls" port="8089" coreVersion="2"/>
+        <connector port="8443" _name="https"/>
+        <connector port="8444" useFederationTruststore="true" _name="fed_https"/>
+        <connector port="8446" clientAuth="false" _name="cert_https"/>
+    </network>
+    <auth>
+        <File location="UserAuthenticationFile.xml"/>
+    </auth>
+    <submission ignoreStaleMessages="false" validateXml="false"/>
+    <subscription reloadPersistent="false"/>
+    <repository enable="true" numDbConnections="16" primaryKeyBatchSize="500" insertionBatchSize="500">
+        <connection url="jdbc:postgresql://tak-db:5432/cot" username="martiuser" password="e2e-only"/>
+    </repository>
+    <repeater enable="true" periodMillis="3000" staleDelayMillis="15000"/>
+    <filter>
+        <flowtag enable="false" text=""/>
+        <streamingbroker enable="true"/>
+        <scrubber enable="false" action="overwrite"/>
+    </filter>
+    <buffer>
+        <queue/>
+        <latestSA enable="true"/>
+    </buffer>
+    <dissemination smartRetry="false"/>
+    <security>
+        <tls keystore="JKS" keystoreFile="/opt/tak/certs/files/takserver.jks" keystorePass="atakatak" truststore="JKS" truststoreFile="/opt/tak/certs/files/truststore-root.jks" truststorePass="atakatak" context="TLSv1.2" keymanager="SunX509"/>
+    </security>
+    <federation allowFederatedDelete="false" enableFederation="true">
+        <federation-server port="9000" v1enabled="false" v2port="9001" v2enabled="true" webBaseUrl="https://localhost:8443/Marti">
+            <tls keystore="JKS" keystoreFile="/opt/tak/certs/files/takserver.jks" keystorePass="atakatak" truststore="JKS" truststoreFile="/opt/tak/certs/files/fed-truststore.jks" truststorePass="atakatak" context="TLSv1.2" keymanager="SunX509"/>
+            <federation-port port="9000" tlsVersion="TLSv1.2"/>
+            <v1Tls tlsVersion="TLSv1.2"/>
+            <federation-token-authentication enabled="false" tls="true" port="9002"/>
+        </federation-server>
+        <fileFilter>
+            <fileExtension>pref</fileExtension>
+        </fileFilter>
+    </federation>
+    <plugins/>
+    <cluster/>
+    <vbm/>
+</Configuration>

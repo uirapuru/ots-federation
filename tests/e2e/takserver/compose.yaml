@@ -1,0 +1,40 @@
+# TAK Server 5.8 with PostGIS for tests/e2e/run_direct.sh (Compose project ofd-tak).
+# The image is proprietary and is not built in this repository: E2E_TAKSERVER_IMAGE names a
+# local image (default taklab/takserver:5.8-RELEASE-75). E2E_TAK_DATA is the run's work dir
+# with a writable CoreConfig.xml (TAK rewrites it after REST changes) and the certs directory.
+# takserver joins the shared network of the run (E2E_NETWORK) as "takserver": the host
+# firewall blocks containers from reaching host ports, so partners talk over that network.
+x-tak: &tak
+  image: "${E2E_TAKSERVER_IMAGE:-taklab/takserver:5.8-RELEASE-75}"
+  volumes:
+    - "${E2E_TAK_DATA:?}/CoreConfig.xml:/opt/tak/CoreConfig.xml"
+    - "${E2E_TAK_DATA:?}/files:/opt/tak/certs/files"
+    - "./init.sh:/e2e-init.sh:ro"
+services:
+  tak-db:
+    image: postgis/postgis:15-3.4
+    environment: {POSTGRES_DB: cot, POSTGRES_USER: martiuser, POSTGRES_PASSWORD: e2e-only}
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U martiuser -d cot"], interval: 2s, retries: 30}
+  tak-init:
+    <<: *tak
+    entrypoint: ["/bin/bash", "/e2e-init.sh"]
+    depends_on: {tak-db: {condition: service_healthy}}
+  takserver:
+    <<: *tak
+    depends_on: {tak-init: {condition: service_completed_successfully}}
+    environment:
+      CONFIG_MAX_HEAP: "512"
+      MESSAGING_MAX_HEAP: "1536"
+      API_MAX_HEAP: "1536"
+      PLUGIN_MANAGER_MAX_HEAP: "384"
+      RETENTION_MAX_HEAP: "384"
+    networks:
+      default: {}
+      shared: {aliases: [takserver]}
+    ports:
+      - "127.0.0.1:${E2E_TAK_API_PORT:-55443}:8443"
+      - "127.0.0.1:${E2E_TAK_COT_PORT:-55089}:8089"
+networks:
+  shared:
+    external: true
+    name: "${E2E_NETWORK:?}"

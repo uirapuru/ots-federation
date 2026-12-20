@@ -75,6 +75,12 @@ class CotClient:
     def close(self) -> None:
         self._closed = True
         try:
+            # shutdown() first: close() alone leaves the connection open while the reader thread
+            # still sits in recv(), and OTS notices the disconnect only seconds later.
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
             self._sock.close()
         except OSError:
             pass

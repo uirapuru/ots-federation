@@ -51,6 +51,9 @@ def wait_for(check, timeout: float, step: float = 1.0):
 
 
 class Run:
+    POSITIONS_NEEDED = 9                         # of 10 alfa positions in s2_scope_groups
+    PROJECTS = ("ofe2e-a", "ofe2e-b")            # Compose projects whose restart s6 rules out
+
     def __init__(self, work: Path) -> None:
         self.work = work
         self.ots = {side: Ots(conf["api"]) for side, conf in SIDES.items()}
@@ -198,7 +201,7 @@ class Run:
         start, sent = self.send_positions("alfa", 10, 2.0, 52.0, others=("charlie",))
         time.sleep(6)
         got = self.got_lats("bravo", "alfa", start) & sent
-        self.check("scope zwiad: alfa positions reach bravo", len(got) >= 9, f"{len(got)} of 10")
+        self.check("scope zwiad: alfa positions reach bravo", len(got) >= self.POSITIONS_NEEDED, f"{len(got)} of 10")
         leaked = self.anything_from("bravo", "charlie", 0)
         leaked += self.anything_from("delta", "charlie", 0)
         self.check("scope zwiad: nothing from charlie", not leaked, f"{len(leaked)} events from charlie at B")
@@ -242,7 +245,7 @@ class Run:
 
     def started_at(self) -> dict[str, str]:
         ids = []
-        for project in ("ofe2e-a", "ofe2e-b"):
+        for project in self.PROJECTS:
             ids += subprocess.run(["docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={project}"],
                                   capture_output=True, text=True, check=True).stdout.split()
         out = subprocess.run(["docker", "inspect", "--format", "{{.Name}} {{.State.StartedAt}}", *ids],

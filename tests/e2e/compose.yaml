@@ -1,6 +1,8 @@
 # Próba całości: jeden plik na dwie instancje OTS 1.8.3 z wtyczką ots-federation.
 # run.sh uruchamia go dwa razy: COMPOSE_PROJECT_NAME=ofe2e-a|ofe2e-b, PORT_BASE=380|480,
 # E2E_DATA=<katalog danych strony>. Kontenery ots są też w sieci klastra k3d z hubem (E2E_K3D_NETWORK).
+# run_direct.sh (etap 2) używa tego pliku dla ofd-a, ofd-b i ofd-c: E2E_K3D_NETWORK to wtedy wspólna
+# sieć próby (ofd-net), a compose.subnet.yaml nadaje sieci domyślnej stałą podsieć.
 x-ots: &ots
   image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.2.0}"
   env_file: ots.env

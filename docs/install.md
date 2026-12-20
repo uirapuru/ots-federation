@@ -188,3 +188,35 @@ Po dłuższym wyłączeniu naszego serwera `fed_daemon` OTS 1.8.3 nie łączy si
 
     docker run --rm --entrypoint /app/venv/bin/python ots-federation/ots:0.2.0 -m pip check
     RUN_DOCKER=1 .venv/bin/pytest tests/test_build.py -q
+
+## Próba całości
+
+Etap 1 (federacja przez hub): `tests/e2e/run.sh`, opis w `README.pl.md`.
+
+Etap 2 (połączenia bezpośrednie, bez huba):
+
+    tests/e2e/run_direct.sh             # buduje obrazy i uruchamia próbę
+    SKIP_BUILD=1 tests/e2e/run_direct.sh
+    KEEP=1 tests/e2e/run_direct.sh      # zostawia kontenery i dane do oglądania
+
+Skrypt stawia projekty Compose `ofd-a` i `ofd-b` (OTS z wtyczką), `ofd-c` (OTS 1.8.3 bez wtyczki)
+i `ofd-tak` (TAK Server 5.8). Wszystkie serwery są w jednej sieci Dockera `ofd-net` i łączą się po
+nazwach kontenerów, bo zapora hosta nie przepuszcza ruchu z kontenerów na porty hosta. Sieci
+dostają stałe podsieci `10.231.0.0/24`–`10.231.4.0/24`. Inny prefiks ustawisz zmienną
+`E2E_SUBNET_PREFIX`, na przykład `E2E_SUBNET_PREFIX=10.232`.
+
+Scenariusze:
+
+1. OTS A z rolą serwera i federacją przychodzącą, OTS B z federacją wychodzącą do A.
+2. A łączy się do TAK Servera.
+3. TAK Server łączy się do roli serwera A.
+4. OTS C bez wtyczki łączy się do roli serwera A.
+
+Obrazu TAK Servera nie ma w repozytorium. Skrypt używa lokalnego obrazu ze zmiennej
+`E2E_TAKSERVER_IMAGE` (domyślnie `taklab/takserver:5.8-RELEASE-75`). Bez tego obrazu
+scenariusze 2 i 3 kończą się linią `SKIP`. Próba kończy się linią `E2E DIRECT OK` albo kodem 1.
+Na koniec skrypt usuwa kontenery, wolumeny, sieć `ofd-net` i katalog danych.
+
+TAK Server 5.8 przy pierwszym starcie czasem kończy się błędem `FileAlreadyExistsException:
+TAKIgniteConfig.xml` i nie przyjmuje połączeń. Skrypt wykrywa ten błąd w dzienniku i raz
+restartuje kontener TAK Servera.
