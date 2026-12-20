@@ -322,7 +322,7 @@ class FederationService:
             f.link == "direct" and f.direction == "outbound" for f in state.federations)
         write_daemon_files(
             self.root, state, tech_identities=identities, ots_ca_pem=self.adapter.ots_ca_pem(),
-            hub_identity=self._identity(state, ca, client_needed, "tls", issue_hub_identity),
+            client_identity=self._identity(state, ca, client_needed, "tls", issue_hub_identity),
             server_identity=self._identity(state, ca, state.server_role.enabled, "server",
                                            issue_server_identity))
 

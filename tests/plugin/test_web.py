@@ -488,9 +488,34 @@ def test_identity_renewed_on_server_name_change(tmp_path):
     first = {n: (tls / n).read_bytes() for n in ("tls.crt", "server.crt")}
     service.sync()
     assert {n: (tls / n).read_bytes() for n in first} == first  # unchanged: reused
+    ca_before = (root / "ca" / "ca.pem").read_bytes()
     state.server_name = "alpha.example"
     StateStore(root).save(state)
     service.sync()
+    assert (root / "ca" / "ca.pem").read_bytes() == ca_before
     for name in first:
         assert (tls / name).read_bytes() != first[name]
         assert _cn_of(tls / name) == "alpha.example"
+
+
+@pytest.mark.parametrize("days_before_expiry, reissued", [(20, True), (40, False)])
+def test_identity_renewal_window(tmp_path, days_before_expiry, reissued):
+    import datetime
+    from ots_federation.pki import HUB_IDENTITY_DAYS
+    state = State("ots.example", HubSettings("hub:1", "hub", "HUBCA"), [], ServerRole(True, 9001))
+    root, service = _service(tmp_path, state)
+    service.sync()
+    tls = root / "daemon" / "tls"
+    before = {n: (tls / n).read_bytes() for n in ("tls.crt", "tls.key", "server.crt", "server.key")}
+    ca_before = (root / "ca" / "ca.pem").read_bytes()
+    expiry = load_pem_x509_certificate(before["tls.crt"]).not_valid_after_utc
+    assert HUB_IDENTITY_DAYS > 40
+    service._now = lambda: expiry - datetime.timedelta(days=days_before_expiry)
+    service.sync()
+    after = {n: (tls / n).read_bytes() for n in before}
+    assert (root / "ca" / "ca.pem").read_bytes() == ca_before
+    for name in before:
+        assert (after[name] != before[name]) is reissued, name
+    if reissued:
+        for name in ("tls.crt", "server.crt"):
+            assert after[name].endswith(ca_before)

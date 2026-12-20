@@ -87,7 +87,7 @@ def _state():
 
 def test_daemon_files_parse_with_daemon_parser(tmp_path):
     write_daemon_files(tmp_path, _state(), tech_identities={"FED-AB12": (b"C", b"K")},
-                       ots_ca_pem=b"OTSCA", hub_identity=(b"CHAIN", b"TLSKEY"))
+                       ots_ca_pem=b"OTSCA", client_identity=(b"CHAIN", b"TLSKEY"))
     entries = parse_federations((tmp_path / "daemon/federations.json").read_text())
     assert entries == [FederationEntry("FED-AB12", "fed-ab12", "partner",
                                        DScope(False, ("g",), ("m",)), "in", ("pg",), "hub")]
@@ -100,7 +100,7 @@ def test_daemon_files_parse_with_daemon_parser(tmp_path):
 
 def test_daemon_files_written_atomically(tmp_path):
     write_daemon_files(tmp_path, _state(), tech_identities={"FED-AB12": (b"C", b"K")},
-                       ots_ca_pem=b"X", hub_identity=(b"A", b"B"))
+                       ots_ca_pem=b"X", client_identity=(b"A", b"B"))
     assert list(tmp_path.rglob("*.tmp")) == []
 
 
@@ -108,7 +108,7 @@ def test_removed_federation_files_deleted(tmp_path):
     two = _state()
     two.federations.append(Federation("fed-cd34", "FED-CD34", "p2", "CA"))
     ids = {"FED-AB12": (b"C", b"K"), "FED-CD34": (b"C2", b"K2")}
-    write_daemon_files(tmp_path, two, tech_identities=ids, ots_ca_pem=b"X", hub_identity=(b"A", b"B"))
+    write_daemon_files(tmp_path, two, tech_identities=ids, ots_ca_pem=b"X", client_identity=(b"A", b"B"))
     one = _state()
     write_daemon_files(tmp_path, one, tech_identities={"FED-AB12": ids["FED-AB12"]}, ots_ca_pem=b"X")
     u = tmp_path / "daemon/users"
@@ -125,7 +125,7 @@ def test_state_dirs_are_0700(tmp_path):
     ensure_federation_ca(root, has_federations=False)
     StateStore(root).save(_state())
     write_daemon_files(root, _state(), tech_identities={"FED-AB12": (b"C", b"K")},
-                       ots_ca_pem=b"X", hub_identity=(b"A", b"B"))
+                       ots_ca_pem=b"X", client_identity=(b"A", b"B"))
     for d in (root, root / "ca", root / "daemon", root / "daemon/tls", root / "daemon/users"):
         assert stat.S_IMODE(os.stat(d).st_mode) == 0o700, d
 
@@ -170,6 +170,7 @@ def test_server_identity_ip_san(tmp_path):
     ca_pem, ca_key = ensure_federation_ca(tmp_path, has_federations=False)
     chain, _ = issue_server_identity(ca_pem, ca_key, "203.0.113.7")
     leaf = x509.load_pem_x509_certificates(chain)[0]
+    assert leaf.subject.rfc4514_string() == "CN=203.0.113.7"
     san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert san.get_values_for_type(x509.IPAddress) == [ipaddress.ip_address("203.0.113.7")]
     assert san.get_values_for_type(x509.DNSName) == []
@@ -180,7 +181,7 @@ def test_daemon_files_v2_direct_entries_parse(tmp_path):
         _direct("FED-AB12", "outbound", partner_address="[2001:db8::1]:9001", partner_server_name="p.example"),
         _direct("FED-CD34", "inbound")])
     ids = {"FED-AB12": (b"C", b"K"), "FED-CD34": (b"C", b"K")}
-    write_daemon_files(tmp_path, state, tech_identities=ids, ots_ca_pem=b"X", hub_identity=(b"A", b"B"))
+    write_daemon_files(tmp_path, state, tech_identities=ids, ots_ca_pem=b"X", client_identity=(b"A", b"B"))
     entries = parse_federations((tmp_path / "daemon/federations.json").read_text())
     assert [(e.link, e.direction, e.partner_address, e.partner_server_name) for e in entries] == [
         ("direct", "outbound", "[2001:db8::1]:9001", "p.example"), ("direct", "inbound", "", "")]
@@ -189,7 +190,7 @@ def test_daemon_files_v2_direct_entries_parse(tmp_path):
 def test_client_identity_without_hub_for_outbound_direct(tmp_path):
     state = State("srv", None, [_direct("FED-AB12", "outbound", partner_address="h:1")])
     ids = {"FED-AB12": (b"C", b"K")}
-    write_daemon_files(tmp_path, state, tech_identities=ids, ots_ca_pem=b"X", hub_identity=(b"A", b"B"))
+    write_daemon_files(tmp_path, state, tech_identities=ids, ots_ca_pem=b"X", client_identity=(b"A", b"B"))
     tls = tmp_path / "daemon/tls"
     assert (tls / "tls.crt").exists() and not (tls / "hub-ca.pem").exists()
     # Only an inbound direct link left: no client identity needed any more.
@@ -222,7 +223,7 @@ def test_partner_ca_files_written_before_list_and_removed_after(tmp_path, monkey
 
 def test_hub_federation_has_no_partner_file_and_hub_ca_only_with_hub(tmp_path):
     write_daemon_files(tmp_path, _state(), tech_identities={"FED-AB12": (b"C", b"K")}, ots_ca_pem=b"X",
-                       hub_identity=(b"A", b"B"))
+                       client_identity=(b"A", b"B"))
     assert list((tmp_path / "daemon/partners").iterdir()) == []
 
 

@@ -12,9 +12,9 @@ FORMAT_VERSION = 2
 def write_daemon_files(root: Path, state: State, *,
                        tech_identities: Mapping[str, tuple[bytes, bytes]],
                        ots_ca_pem: bytes,
-                       hub_identity: tuple[bytes, bytes] | None = None,
+                       client_identity: tuple[bytes, bytes] | None = None,
                        server_identity: tuple[bytes, bytes] | None = None) -> None:
-    """tech_identities: group -> (cert pem, key pem). hub_identity: client (chain, key) for tls/tls.*
+    """tech_identities: group -> (cert pem, key pem). client_identity: client (chain, key) for tls/tls.*
     (hub and outbound direct links). server_identity: (chain, key) for tls/server.* (server role)."""
     daemon = Path(root) / "daemon"
     users, tls, partners = daemon / "users", daemon / "tls", daemon / "partners"
@@ -43,9 +43,9 @@ def write_daemon_files(root: Path, state: State, *,
     if server_identity is not None:
         atomic_write(tls / "server.key", server_identity[1])
         atomic_write(tls / "server.crt", server_identity[0], 0o644)
-    if hub_identity is not None:
-        atomic_write(tls / "tls.key", hub_identity[1])
-        atomic_write(tls / "tls.crt", hub_identity[0], 0o644)
+    if client_identity is not None:
+        atomic_write(tls / "tls.key", client_identity[1])
+        atomic_write(tls / "tls.crt", client_identity[0], 0o644)
     if state.hub is not None:
         atomic_write(tls / "hub-ca.pem", state.hub.ca_pem.encode("utf-8"), 0o644)
     atomic_write(daemon / "federations.json",

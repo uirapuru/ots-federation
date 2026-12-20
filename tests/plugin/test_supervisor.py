@@ -321,7 +321,8 @@ def test_supervisor_passes_server_port_when_enabled(tmp_path):
         supervisor.stop()
 
 
-def test_supervisor_starts_daemon_without_hub_when_direct_exists(tmp_path):
+def test_environment_without_hub_still_runs_daemon(tmp_path):
+    # The supervisor has no hub gate: without a hub the child starts with no FED_HUB_* variables.
     env = daemon_environment(APP_CONFIG, {}, tmp_path, "alfa", None, ("a", "b"), 9001)
     popen = Popen()
     supervisor = Supervisor(tmp_path, config(tmp_path), env, popen=popen)
