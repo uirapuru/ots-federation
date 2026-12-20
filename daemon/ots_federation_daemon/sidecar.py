@@ -46,17 +46,17 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import MappingProxyType
 from typing import Mapping
 
 import aio_pika
 
 from ots_federation_daemon.backoff import Backoff
 from ots_federation_daemon.federations import Scope
-from ots_federation_daemon.config import ConfigWatcher, DirectPeer, GroupIdentity, Snapshot
+from ots_federation_daemon.config import ConfigWatcher, GroupIdentity, Snapshot
+from ots_federation_daemon.direct_links import OutboundLinks, ServerRole
 from ots_federation_daemon.diagnostics import certificates, clip, iso, probe_direct, probe_hub
 from ots_federation_daemon.proto import fig_pb2
-from ots_federation_daemon.hub_link import HubLink, TlsFiles
+from ots_federation_daemon.hub_link import HubLink
 from ots_federation_daemon.links import LinkTable, LinkUnavailable, RolUnsupported
 from ots_federation_daemon.marti import MartiClient, OtsAdminClient
 from ots_federation_daemon.metrics import UNKNOWN_GROUP, Metrics
@@ -65,7 +65,7 @@ from ots_federation_daemon.names import outgoing_queue, tech_username
 from ots_federation_daemon.ots_socket import TechSocket
 from ots_federation_daemon.rabbit import DMS_EXCHANGE, PREFETCH, MissionPipe, OutgoingPipe, declare_exchanges
 from ots_federation_daemon.router import Router
-from ots_federation_daemon.server import FederationServer, InboundPeer
+from ots_federation_daemon.server import FederationServer
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +78,6 @@ FLUSH_HOLD_S = 30.0
 
 class SettingsError(Exception):
     pass
-
-
-@dataclass
-class _DirectClient:
-    """An outbound direct link and what it was built from (a change rebuilds it)."""
-    key: tuple
-    link: object
-    task: asyncio.Task
 
 
 @dataclass(frozen=True)
@@ -233,15 +225,12 @@ class Sidecar:
                                 on_event=self.router.handle_incoming, on_rol=self._on_rol,
                                 on_state=self._on_hub_state)
                     if settings.hub_address else None)
-        self._direct_factory = direct_factory
-        self._server_factory = server_factory
-        self._direct_links: dict[str, _DirectClient] = {}
-        self._client_warning: str | None = None
-        # inbound partners for the server; read on a gRPC thread, so swapped whole, never mutated
-        self._partners: Mapping[str, InboundPeer] = MappingProxyType({})
-        self._server_identity: tuple[bytes, bytes] | None = None
-        self._server_warning: str | None = None
-        self.server = None
+        common = dict(settings=settings, links=self.links, on_link_state=self._on_link_state,
+                      forget_holds=self._forget_holds, on_event=self._on_direct_event,
+                      on_rol=self._on_direct_rol)
+        self.outbound = OutboundLinks(factory=direct_factory, **common)
+        self.server_role = ServerRole(factory=server_factory,
+                                      is_outbound=lambda group: group in self.outbound, **common)
         self._socket_entries: dict[str, tuple[object, asyncio.Task]] = {}
         self._pipes: dict[str, OutgoingPipe] = {}
         self._channel = None
@@ -283,6 +272,9 @@ class Sidecar:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), self._settings.poll_seconds)
         finally:
+            # direct links first: server stopped and outbound clients cancelled before the rest
+            with suppress(Exception):
+                await self.close()
             # najpierw misje: petla odswiezania, kolejki misji (zostaja w RabbitMQ), zadania mostu
             refresh_task.cancel()
             await asyncio.gather(refresh_task, return_exceptions=True)
@@ -293,8 +285,6 @@ class Sidecar:
             for task in (*tasks, *sockets):
                 task.cancel()
             await asyncio.gather(*tasks, *sockets, return_exceptions=True)
-            with suppress(Exception):
-                await self.close()
             # ROL odebrany przed zamknieciem huba mogl jeszcze zalozyc zadanie kontrolne
             with suppress(Exception):
                 await self.bridge.close()
@@ -334,9 +324,12 @@ class Sidecar:
         direct_labels = {group: tuple(peer.entry.partner_groups) for group, peer in snapshot.direct.items()}
         self.router.set_direct_labels(direct_labels)
         self.bridge.direct_labels = dict(direct_labels)
-        await self._apply_outbound(snapshot)
+        # partners first: a group that stopped being inbound cannot register a session
+        # while the outbound clients are being rebuilt (awaits below)
+        self.server_role.set_partners(snapshot)
+        await self.outbound.apply(snapshot)
         self._register_hub_link(snapshot.hub_groups)
-        self._apply_inbound(snapshot)
+        self.server_role.sweep()
         for group in [g for g in (*self._hold_until, *self._flush_after) if g not in wanted]:
             self._hold_until.pop(group, None)
             self._flush_after.pop(group, None)
@@ -380,180 +373,28 @@ class Sidecar:
 
     # --- direct links ---------------------------------------------------
 
-    def _client_identity(self) -> tuple[bytes, bytes] | None:
-        tls = self._settings.tls_dir
-        try:
-            return (tls / "tls.crt").read_bytes(), (tls / "tls.key").read_bytes()
-        except OSError as exc:
-            reason = f"Direct federations wait for the client identity {tls}/tls.crt, tls.key: {exc}"
-            if reason != self._client_warning:
-                logger.warning("%s", reason)
-                self._client_warning = reason
-            return None
-
-    async def _apply_outbound(self, snapshot: Snapshot) -> None:
-        wanted = {group: peer for group, peer in snapshot.direct.items()
-                  if peer.entry.direction == "outbound"}
-        for group in [g for g in self._direct_links if g not in wanted]:
-            await self._close_outbound(group)
-        client = self._client_identity() if wanted else None
-        if client is not None:
-            self._client_warning = None
-        for group, peer in wanted.items():
-            entry = peer.entry
-            key = (entry.partner_address, entry.partner_server_name, peer.ca_pem, client)
-            current = self._direct_links.get(group)
-            if current is not None and current.key == key:
-                current.link.configure([group, *entry.partner_groups])
-                continue
-            if current is not None:
-                logger.info("Outbound federation %s changed, reconnecting", group)
-                await self._close_outbound(group)
-            if client is not None:
-                self._open_outbound(group, peer, key, client)
-
-    def _open_outbound(self, group: str, peer: DirectPeer, key: tuple,
-                       client: tuple[bytes, bytes]) -> None:
-        entry = peer.entry
-        holder: list = []
-
-        def on_state(connected: bool) -> None:
-            # a link already replaced or removed no longer speaks for the group
-            if holder and self.links.get(group) is holder[0]:
-                self._on_link_state(group, connected)
-
-        link = self._direct_factory(
-            address=entry.partner_address, server_name=entry.partner_server_name,
-            env=self._settings.env, tls=TlsFiles(peer.ca_pem, client[0], client[1]),
-            kind="outbound",
-            on_event=lambda event: self.router.handle_incoming(event, group=group),
-            on_rol=lambda program: self._on_rol(program, group=group),
-            on_state=on_state)
-        holder.append(link)
+    def _forget_holds(self, group: str) -> None:
         self._hold_until.pop(group, None)
         self._flush_after.pop(group, None)
-        self.links.set(group, link)
-        link.configure([group, *entry.partner_groups])
-        self._direct_links[group] = _DirectClient(key, link, asyncio.create_task(link.run()))
-        logger.info("Outbound federation %s: connecting to %s", group, entry.partner_address)
-
-    async def _close_outbound(self, group: str) -> None:
-        client = self._direct_links.pop(group)
-        if self.links.get(group) is client.link:
-            self.links.set(group, None)
-            self._hold_until.pop(group, None)
-            self._flush_after.pop(group, None)
-        client.task.cancel()
-        await asyncio.gather(client.task, return_exceptions=True)
         self._state_dirty.set()
 
-    def _apply_inbound(self, snapshot: Snapshot) -> None:
-        self._partners = MappingProxyType({
-            group: InboundPeer(group, peer.ca_pem, tuple(peer.entry.partner_groups))
-            for group, peer in snapshot.direct.items() if peer.entry.direction == "inbound"})
-        for group in self.links.groups():
-            link = self.links.get(group)
-            if getattr(link, "kind", "") == "inbound" and group not in self._partners:
-                self.links.set(group, None)
-                self._hold_until.pop(group, None)
-                self._flush_after.pop(group, None)
-        server = self.server
-        if server is None:
-            return
-        self._read_server_identity()
-        try:
-            # ends sessions of removed federations and of changed CAs
-            server.refresh()
-        except Exception:
-            logger.exception("Federation server refresh failed")
-        for group in self._partners:
-            if self.links.get(group) is None and server.session(group) is not None:
-                self._on_server_state(group, True)
-
-    # --- server role ----------------------------------------------------
-
-    def _read_server_identity(self) -> tuple[bytes, bytes] | None:
-        """server.crt (chain) and server.key; the last good pair is kept for the server."""
-        tls = self._settings.tls_dir
-        try:
-            identity = (tls / "server.crt").read_bytes(), (tls / "server.key").read_bytes()
-        except OSError:
-            return None
-        self._server_identity = identity
-        return identity
-
-    def _identity(self) -> tuple[bytes, bytes]:
-        # called by the server on every TLS handshake (gRPC thread)
-        identity = self._server_identity
-        if identity is None:
-            raise RuntimeError("federation server identity missing")
-        return identity
-
-    def _warn_server(self, reason: str) -> None:
-        if reason != self._server_warning:
-            logger.warning("%s", reason)
-            self._server_warning = reason
-
-    async def ensure_server(self) -> None:
-        """Starts the server role once its identity exists; never raises (R7)."""
-        settings = self._settings
-        if settings.server_port <= 0:
-            return
-        if self.server is not None:
-            # a new certificate is served at the next handshake (dynamic credentials)
-            self._read_server_identity()
-            return
-        if self._read_server_identity() is None:
-            self._warn_server(f"Federation server not started: {settings.tls_dir}/server.crt "
-                              f"or server.key missing, retrying")
-            return
-        server = self._server_factory(
-            bind=settings.server_bind, port=settings.server_port, identity=self._identity,
-            partners=lambda: self._partners, on_event=self._on_server_event,
-            on_rol=self._on_server_rol, on_state=self._on_server_state, env=settings.env)
-        self.server = server
-        try:
-            await server.start()
-        except Exception as exc:
-            self.server = None
-            self._warn_server(f"Federation server on {settings.server_bind}:{settings.server_port} "
-                              f"not started ({type(exc).__name__}: {exc}), retrying")
-            with suppress(Exception):
-                await server.stop()
-            return
-        self._server_warning = None
-
-    def _on_server_state(self, group: str, connected: bool) -> None:
-        """A server session opened (also a replacement: re-read it) or the group lost it."""
-        if connected:
-            server = self.server
-            session = server.session(group) if server is not None else None
-            if session is None or group not in self._partners:
-                return
-            self.links.set(group, session)
-            self._on_link_state(group, True)
-            return
-        link = self.links.get(group)
-        if link is not None and getattr(link, "kind", "") == "inbound":
-            self.links.set(group, None)
-            self._on_link_state(group, False)
-
-    async def _on_server_event(self, group: str, event: fig_pb2.FederatedEvent) -> None:
+    async def _on_direct_event(self, event: fig_pb2.FederatedEvent, group: str) -> None:
         await self.router.handle_incoming(event, group=group)
 
-    async def _on_server_rol(self, group: str, program: fig_pb2.ROL) -> None:
+    async def _on_direct_rol(self, program: fig_pb2.ROL, group: str) -> None:
         await self._on_rol(program, group=group)
+
+    @property
+    def server(self):
+        return self.server_role.server
+
+    async def ensure_server(self) -> None:
+        await self.server_role.ensure()
 
     async def close(self) -> None:
         """Stops direct clients and the server role."""
-        for group in list(self._direct_links):
-            await self._close_outbound(group)
-        server, self.server = self.server, None
-        if server is not None:
-            try:
-                await server.stop()
-            except Exception:
-                logger.exception("Stopping the federation server failed")
+        await self.outbound.close()
+        await self.server_role.stop()
 
     def _register_hub_link(self, hub_groups: list[str]) -> None:
         """The hub link serves every active hub group; groups that left the hub lose it."""

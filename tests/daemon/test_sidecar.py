@@ -1223,6 +1223,7 @@ class FakeOutboundLink:
         self.started = False
         self.cancelled = False
         self.sent = []
+        self.on_cancel = None
 
     def configure(self, groups, *, reconnect=False):
         self.configured.append(sorted(set(groups)))
@@ -1233,6 +1234,8 @@ class FakeOutboundLink:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             self.cancelled = True
+            if self.on_cancel is not None:
+                self.on_cancel()
             raise
 
     async def send(self, event):
@@ -1248,8 +1251,11 @@ class FakeOutboundLink:
 class DirectFactory:
     def __init__(self):
         self.links = []
+        self.fail_for = set()
 
     def __call__(self, **kwargs):
+        if kwargs["address"] in self.fail_for:
+            raise ValueError("broken link")
         link = FakeOutboundLink(**kwargs)
         self.links.append(link)
         return link
@@ -1659,6 +1665,7 @@ def test_rol_unsupported_on_mission_queue_is_dropped_and_acked(tmp_path):
 
     async def scenario():
         sidecar, _ = mission_sidecar(tmp_path)
+        await sidecar.apply(snapshot(tmp_path))
 
         async def unsupported(group, body):
             raise RolUnsupported("no ClientROLStream")
@@ -1668,7 +1675,7 @@ def test_rol_unsupported_on_mission_queue_is_dropped_and_acked(tmp_path):
         await sidecar.on_mission_message("FED-AAAA", message)
         assert message.acked and message.nacked is None
         assert "FED-AAAA" not in sidecar._hold_until
-        assert value(sidecar, "fed_sidecar_dropped_total", group="-", reason="rol_unsupported") == 1
+        assert value(sidecar, "fed_sidecar_dropped_total", group="FED-AAAA", reason="rol_unsupported") == 1
 
         async def unsupported_out(group, body, **kwargs):
             raise RolUnsupported("no ClientROLStream")
@@ -1677,5 +1684,88 @@ def test_rol_unsupported_on_mission_queue_is_dropped_and_acked(tmp_path):
         message = FakeMessage(local_body())
         await sidecar.on_outgoing("FED-AAAA", message)
         assert message.acked and "FED-AAAA" not in sidecar._hold_until
+        assert value(sidecar, "fed_sidecar_dropped_total", group="FED-AAAA", reason="rol_unsupported") == 2
+
+    asyncio.run(scenario())
+
+
+def test_inbound_session_cannot_take_group_switched_to_outbound(tmp_path):
+    """A replacement session's on_state(True) fired while outbound clients are rebuilt
+    (inside an await of apply) must not take a group that just became outbound."""
+    async def scenario():
+        write_client_tls(tmp_path)
+        write_server_identity(tmp_path)
+        sidecar, directs, servers = make_direct(tmp_path, server_port=9001)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-YYYY": ("y.example:1", b"CAY")},
+                                         inbound={"FED-XXXX": b"CAX"}))
+        await sidecar.ensure_server()
+        await asyncio.sleep(0)
+        [server] = servers.servers
+        session = server.sessions["FED-XXXX"] = FakeSession("FED-XXXX")
+        server.kwargs["on_state"]("FED-XXXX", True)
+        assert sidecar.links.get("FED-XXXX") is session
+        old_y = directs.links[0]
+        old_y.on_cancel = lambda: server.kwargs["on_state"]("FED-XXXX", True)
+        await sidecar.apply(fed_snapshot(tmp_path, outbound={"FED-XXXX": ("x.example:1", b"CAX2"),
+                                                              "FED-YYYY": ("y.example:2", b"CAY")}))
+        assert old_y.cancelled
+        new_x = next(link for link in directs.links if link.kwargs["address"] == "x.example:1")
+        assert sidecar.links.get("FED-XXXX") is new_x
+        assert dict(server.kwargs["partners"]()) == {}
+        # a stray on_state later changes nothing either
+        server.kwargs["on_state"]("FED-XXXX", True)
+        assert sidecar.links.get("FED-XXXX") is new_x
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_outbound_link_reregistered_when_displaced(tmp_path):
+    async def scenario():
+        write_client_tls(tmp_path)
+        sidecar, directs, _ = make_direct(tmp_path)
+        spec = {"FED-DDDD": ("partner.example:9102", b"CA1")}
+        await sidecar.apply(fed_snapshot(tmp_path, outbound=spec))
+        [link] = directs.links
+        sidecar.links.set("FED-DDDD", None)
+        link.connected = True
+        await sidecar.apply(fed_snapshot(tmp_path, outbound=spec))
+        assert sidecar.links.get("FED-DDDD") is link and directs.links == [link]
+        assert "FED-DDDD" in sidecar._flush_after
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_outbound_links_kept_while_client_identity_unreadable(tmp_path):
+    async def scenario():
+        tls = write_client_tls(tmp_path)
+        sidecar, directs, _ = make_direct(tmp_path)
+        spec = {"FED-DDDD": ("partner.example:9102", b"CA1")}
+        await sidecar.apply(fed_snapshot(tmp_path, outbound=spec))
+        await asyncio.sleep(0)
+        [link] = directs.links
+        (tls / "tls.key").unlink()
+        await sidecar.apply(fed_snapshot(tmp_path, outbound=spec))
+        assert directs.links == [link] and not link.cancelled
+        assert sidecar.links.get("FED-DDDD") is link
+        await sidecar.close()
+
+    asyncio.run(scenario())
+
+
+def test_one_broken_outbound_group_does_not_stop_others(tmp_path, caplog):
+    async def scenario():
+        write_client_tls(tmp_path)
+        sidecar, directs, _ = make_direct(tmp_path)
+        directs.fail_for.add("bad.example:1")
+        await sidecar.apply(fed_snapshot(tmp_path, hub=("FED-AAAA",),
+                                         outbound={"FED-BADD": ("bad.example:1", b"CA1"),
+                                                   "FED-DDDD": ("partner.example:9102", b"CA1")}))
+        assert sidecar.links.get("FED-BADD") is None
+        assert sidecar.links.get("FED-DDDD") is directs.links[0]
+        assert sidecar.links.get("FED-AAAA") is sidecar.hub
+        assert "FED-BADD" in caplog.text
+        await sidecar.close()
 
     asyncio.run(scenario())

@@ -269,7 +269,7 @@ REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not All
 
 class DiagServer:
     def __init__(self, *, status: Callable[[], dict], drops: DropLog,
-                 probe: Callable[[], Awaitable[dict]],
+                 probe: Callable[..., Awaitable[dict]],
                  host: str = DIAG_HOST, port: int = DIAG_PORT) -> None:
         self._status = status
         self._drops = drops
