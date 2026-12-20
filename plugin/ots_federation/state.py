@@ -116,8 +116,11 @@ class StateStore:
                 raise ValueError("unsupported state version")
             hub = raw.get("hub")
             role = raw.get("server_role") or {}
+            port = int(role.get("port", 9001))
+            if not 1 <= port <= 65535:
+                raise ValueError(f"server role port out of range: {port}")
             return State(
-                server_role=ServerRole(bool(role.get("enabled", False)), int(role.get("port", 9001))),
+                server_role=ServerRole(bool(role.get("enabled", False)), port),
                 server_name=raw.get("server_name", ""),
                 hub=HubSettings(hub["address"], hub["server_name"], hub["ca_pem"]) if hub else None,
                 federations=[_federation_from(f) for f in raw.get("federations", [])])

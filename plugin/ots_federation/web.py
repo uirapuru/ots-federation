@@ -827,8 +827,11 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
         links: dict = {}
         if current.federations:
             try:
-                links = daemon.status().get("links") or {}
+                daemon_status = daemon.status()
             except DaemonUnavailable:
+                daemon_status = None
+            links = daemon_status.get("links") if isinstance(daemon_status, dict) else None
+            if not isinstance(links, dict):
                 links = {}
         result["federations"] = [_federation_dict(f, adapter.get_viewers(f.incoming_group), links.get(f.group))
                                  for f in current.federations]

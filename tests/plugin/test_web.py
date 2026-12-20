@@ -66,10 +66,13 @@ class FakeDaemon:
         self.probed_groups = []
         self.links = {}
         self.down = False
+        self.raw_status = None
 
     def status(self):
         if self.down:
             raise DaemonUnavailable()
+        if self.raw_status is not None:
+            return self.raw_status
         return {"hub": {"connected": True}, "links": dict(self.links)}
 
     def counters(self):
@@ -877,3 +880,12 @@ def test_partner_ca_cannot_be_our_ca_or_hub_ca(client_admin, env, partner_ca, tm
     for bad in (ours, partner_ca + ours, hub_ca, _ca(tmp_path, "x")[0].decode() + hub_ca):
         _assert_error(_direct(client_admin, bad, incoming_group="bad"), 409, "partner_ca_own")
     assert len(StateStore(env["root"]).load().federations) == 1
+
+
+def test_state_survives_daemon_status_that_is_not_an_object(client_admin, env, partner_ca):
+    _direct(client_admin, partner_ca)
+    for raw in (["not", "a", "dict"], {"links": ["x"]}, "text"):
+        env["daemon"].raw_status = raw
+        response = client_admin.get("/state")
+        assert response.status_code == 200, raw
+        assert response.get_json()["federations"][0]["group"]

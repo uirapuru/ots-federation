@@ -236,3 +236,14 @@ def test_server_identity_files_written_and_removed(tmp_path):
     state.server_role = ServerRole(False, 9001)
     write_daemon_files(tmp_path, state, tech_identities={}, ots_ca_pem=b"X")
     assert not (tls / "server.crt").exists() and not (tls / "server.key").exists()
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, 99999])
+def test_state_with_role_port_out_of_range_is_corrupted(tmp_path, port):
+    store = StateStore(tmp_path)
+    store.save(State())
+    raw = json.loads((tmp_path / "state.json").read_text())
+    raw["server_role"] = {"enabled": True, "port": port}
+    (tmp_path / "state.json").write_text(json.dumps(raw))
+    with pytest.raises(StateError):
+        store.load()
