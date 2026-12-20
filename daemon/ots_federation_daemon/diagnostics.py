@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
-from ots_federation_daemon.peer_name import discover_server_name
+from ots_federation_daemon.peer_name import ClientCertRejected, check_accepted, discover_server_name
 
 logger = logging.getLogger(__name__)
 
@@ -214,11 +214,17 @@ async def probe_hub(address: str, server_name: str, tls_dir: Path, *,
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(tls_dir / "hub-ca.pem"))
         context.load_cert_chain(str(tls_dir / "tls.crt"), str(tls_dir / "tls.key"))
         context.set_alpn_protocols(["h2"])
-        _, writer = await asyncio.wait_for(
+        reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=context, server_hostname=server_name,
                                     ssl_handshake_timeout=timeout),
             timeout)
-        result["ms"] = round((loop.time() - started) * 1000, 1)
+        ms = round((loop.time() - started) * 1000, 1)
+        rejected = await check_accepted(reader)
+        if rejected:
+            result["error"] = clip(rejected)
+            result["rejected"] = True
+            return result
+        result["ms"] = ms
         peer = writer.get_extra_info("peercert") or {}
         result["ok"] = True
         result["peerSubject"] = clip(_name(peer.get("subject", ()))) or None
@@ -251,10 +257,14 @@ async def probe_direct(address: str, root_ca: bytes, tls_dir: Path, *,
         host, port = split_address(address)
         tls_dir = Path(tls_dir)
         name = await discover_server_name(host, port, root_ca, (tls_dir / "tls.crt").read_bytes(),
-                                          (tls_dir / "tls.key").read_bytes(), timeout=timeout)
+                                          (tls_dir / "tls.key").read_bytes(), timeout=timeout,
+                                          confirm_accepted=True)
         result["ms"] = round((loop.time() - started) * 1000, 1)
         result["ok"] = True
         result["serverName"] = clip(name)
+    except ClientCertRejected as exc:
+        result["error"] = clip(f"{type(exc).__name__}: {exc}")
+        result["rejected"] = True
     except Exception as exc:
         result["error"] = clip(f"{type(exc).__name__}: {exc}")
     return result

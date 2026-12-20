@@ -13,8 +13,35 @@ import ssl
 import tempfile
 
 
+# Under TLS 1.3 the server checks our client certificate after our side of the
+# handshake has finished, so a completed handshake does not mean we were accepted.
+ACCEPT_WAIT_S = 1.5
+REJECTED_CLIENT_CERT = "the server rejected our client certificate"
+
+
 class PeerNameError(Exception):
     """The partner could not be reached or its certificate is not trusted."""
+
+
+class ClientCertRejected(PeerNameError):
+    """The partner dropped the connection right after the handshake (our certificate)."""
+
+
+async def check_accepted(reader: asyncio.StreamReader, wait: float = ACCEPT_WAIT_S) -> str | None:
+    """None when the server kept the connection open (an HTTP/2 server waits for our
+    preface) or sent data; otherwise the reason it dropped us right after the handshake."""
+    try:
+        await asyncio.wait_for(reader.read(1), wait)
+    except TimeoutError:
+        return None
+    except ssl.SSLError as exc:
+        return f"{REJECTED_CLIENT_CERT} ({exc.reason or exc})"
+    except (ConnectionError, OSError) as exc:
+        return f"{REJECTED_CLIENT_CERT} ({type(exc).__name__})"
+    else:
+        if reader.at_eof():
+            return f"{REJECTED_CLIENT_CERT} (connection closed after the handshake)"
+    return None
 
 
 def _name_from(cert: dict) -> str:
@@ -37,6 +64,8 @@ def _context(root_ca: bytes, cert_chain: bytes, key: bytes) -> ssl.SSLContext:
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    # gRPC servers drop a TLS connection that did not negotiate h2.
+    ctx.set_alpn_protocols(["h2"])
     try:
         ctx.load_verify_locations(cadata=root_ca.decode())
     except (ssl.SSLError, UnicodeDecodeError) as exc:
@@ -56,7 +85,10 @@ def _context(root_ca: bytes, cert_chain: bytes, key: bytes) -> ssl.SSLContext:
 
 
 async def discover_server_name(host: str, port: int, root_ca: bytes, cert_chain: bytes,
-                               key: bytes, *, timeout: float = 10.0) -> str:
+                               key: bytes, *, timeout: float = 10.0,
+                               confirm_accepted: bool = False) -> str:
+    """confirm_accepted: also wait briefly to see whether the server keeps the connection
+    (connection test); the outbound link skips it, gRPC reports a rejection itself."""
     ctx = _context(root_ca, cert_chain, key)
     try:
         ipaddress.ip_address(host)
@@ -65,9 +97,13 @@ async def discover_server_name(host: str, port: int, root_ca: bytes, cert_chain:
         sni = host
     writer = None
     try:
-        _, writer = await asyncio.wait_for(
+        reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=ctx, server_hostname=sni or ""), timeout)
         cert = writer.get_extra_info("ssl_object").getpeercert()
+        if confirm_accepted:
+            rejected = await check_accepted(reader)
+            if rejected:
+                raise ClientCertRejected(rejected)
     except ssl.SSLCertVerificationError as exc:
         raise PeerNameError(f"untrusted partner certificate: {exc.verify_message}") from exc
     except ssl.SSLError as exc:

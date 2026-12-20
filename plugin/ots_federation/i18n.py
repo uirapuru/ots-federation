@@ -110,6 +110,8 @@ MESSAGES = {
         "probing": "Connecting…",
         "probe_ok": "The hub accepted our certificate in {ms} ms.",
         "probe_failed": "Connection failed: {error}",
+        "probe_rejected": "The server closed the connection right after the TLS handshake. It most likely "
+                          "does not trust our certificate: check that it has our CA.",
         "hub_connected": "connected to the hub",
         "hub_disconnected": "not connected to the hub",
         "counters": "Counters since the daemon started",
@@ -255,6 +257,8 @@ MESSAGES = {
         "probing": "Łączę…",
         "probe_ok": "Hub przyjął nasz certyfikat w {ms} ms.",
         "probe_failed": "Nie udało się połączyć: {error}",
+        "probe_rejected": "Serwer zamknął połączenie zaraz po uzgodnieniu TLS. Najpewniej nie ufa "
+                          "naszemu certyfikatowi: sprawdź, czy ma nasze CA.",
         "hub_connected": "połączony z hubem",
         "hub_disconnected": "brak połączenia z hubem",
         "counters": "Liczniki od startu demona",

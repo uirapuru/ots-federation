@@ -516,7 +516,8 @@
     clear(out); btn.disabled = true; out.appendChild(el("span", {class: "muted", text: T.probing}));
     request("POST", "/probe", body).then(function (r) {
       clear(out).appendChild(r.ok ? el("span", {class: "ok", text: fmt(okKey, {ms: Math.round(r.ms)})})
-                                  : el("span", {class: "bad", text: fmt("probe_failed", {error: r.error || "?"})}));
+                                  : el("span", {class: "bad", text: r.rejected ? T.probe_rejected
+                                                                     : fmt("probe_failed", {error: r.error || "?"})}));
     }).catch(function (e) { clear(out).appendChild(el("span", {class: "bad", text: e.message})); })
       .then(function () { btn.disabled = false; });
   }

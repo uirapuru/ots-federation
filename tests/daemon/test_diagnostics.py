@@ -578,6 +578,63 @@ def test_probe_direct_handshakes_with_pinned_ca(tmp_path):
         return good, bad, refused
 
     good, bad, refused = asyncio.run(scenario())
-    assert good["ok"] is True and good["serverName"] == "peer.example" and good["ms"] >= 0
+    assert good["ok"] is True and good["serverName"] == "peer.example" and good["ms"] >= 0, good
     assert bad["ok"] is False and "untrusted" in bad["error"] and bad["ms"] is None
     assert refused["ok"] is False and refused["error"]
+
+
+# --- TLS 1.3: the server verifies our client certificate after our handshake ends ---
+
+async def _tls13_server(material, client_ca_pem: str, tmp_path):
+    """TLS 1.3 server presenting material.server and requiring a client cert from client_ca_pem.
+    It never writes: like an HTTP/2 server waiting for the client preface."""
+    import ssl
+    directory = tmp_path / "srv"
+    directory.mkdir(exist_ok=True)
+    (directory / "s.crt").write_text(material.server.cert_pem + material.hub_ca.cert_pem)
+    (directory / "s.key").write_text(material.server.key_pem)
+    (directory / "ca.pem").write_text(client_ca_pem)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(str(directory / "s.crt"), str(directory / "s.key"))
+    ctx.load_verify_locations(cafile=str(directory / "ca.pem"))
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.set_alpn_protocols(["h2"])
+
+    async def quiet(reader, writer):
+        try:
+            await reader.read(1)
+            await asyncio.sleep(5)
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(quiet, "127.0.0.1", 0, ssl=ctx)
+    return server, server.sockets[0].getsockname()[1]
+
+
+@pytest.mark.parametrize("kind", ["direct", "hub"])
+def test_probe_reports_rejected_client_certificate_under_tls13(tmp_path, kind):
+    from tests.daemon.tls_material import peer_material
+    material = hub_material() if kind == "hub" else peer_material("takserver", ("peer.example",))
+    tls = write_sidecar_tls(tmp_path / "tls", material)
+
+    async def probe(port):
+        if kind == "hub":
+            return await probe_hub(f"127.0.0.1:{port}", HUB_NAME, tls)
+        return await probe_direct(f"127.0.0.1:{port}", material.hub_ca.cert_pem.encode(), tls)
+
+    async def scenario(client_ca_pem):
+        server, port = await _tls13_server(material, client_ca_pem, tmp_path)
+        try:
+            return await probe(port)
+        finally:
+            server.close()
+
+    rejected = asyncio.run(scenario(ots_material().ca.cert_pem))
+    assert rejected["ok"] is False and rejected["ms"] is None
+    assert "rejected our client certificate" in rejected["error"] and rejected["rejected"] is True
+    accepted = asyncio.run(scenario(material.client_ca.cert_pem))
+    assert accepted["ok"] is True and accepted["error"] is None and accepted["ms"] >= 0
+    assert "rejected" not in accepted
