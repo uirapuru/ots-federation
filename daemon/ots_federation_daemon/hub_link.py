@@ -18,6 +18,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Awaitable, Callable, Sequence
 
 import grpc
@@ -26,6 +27,7 @@ from ots_federation_daemon.proto import fig_pb2, fig_pb2_grpc
 from ots_federation_daemon.backoff import HUB_DELAYS, Backoff
 from ots_federation_daemon.links import LinkUnavailable
 from ots_federation_daemon.names import server_id, sidecar_common_name
+from ots_federation_daemon.peer_name import discover_server_name
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +50,20 @@ class HubUnavailable(LinkUnavailable):
     """Hub nie jest polaczony - wiadomosc trzeba oddac do kolejki."""
 
 
-class HubLink:
-    kind = "hub"
+@dataclass(frozen=True)
+class TlsFiles:
+    """In-memory TLS material (direct links); the hub path reads tls_dir instead."""
+    root_ca: bytes
+    cert_chain: bytes
+    key: bytes
 
-    def __init__(self, *, address: str, server_name: str, env: str, tls_dir: Path,
+
+class HubLink:
+    """Federation v2 client session. Serves the hub and, with TlsFiles and
+    an empty server_name, a direct outbound link to a partner TAK Server."""
+
+    def __init__(self, *, address: str, server_name: str, env: str, tls_dir: Path | None = None,
+                 tls: TlsFiles | None = None, kind: str = "hub",
                  on_event: Callable[[fig_pb2.FederatedEvent], Awaitable[None]],
                  on_rol: Callable[[fig_pb2.ROL], Awaitable[None]] | None = None,
                  on_state: Callable[[bool], None] = lambda connected: None,
@@ -62,8 +74,13 @@ class HubLink:
                  wall_clock=time.time) -> None:
         self._address = address
         self._server_name = server_name
+        self._resolved_name = ""
         self._env = env
-        self._tls_dir = Path(tls_dir)
+        if tls is None and tls_dir is None:
+            raise ValueError("either tls or tls_dir is required")
+        self._tls_dir = Path(tls_dir) if tls_dir is not None else None
+        self._tls = tls
+        self.kind = kind
         self._on_event = on_event
         self._on_rol = on_rol
         self._on_state = on_state
@@ -92,11 +109,11 @@ class HubLink:
 
     @property
     def server_name(self) -> str:
-        return self._server_name
+        return self._server_name or self._resolved_name
 
     def status(self) -> dict:
         """Stan polaczenia dla diagnostyki; czasy jako czas uniksowy albo None."""
-        return {"address": self._address, "server_name": self._server_name,
+        return {"address": self._address, "server_name": self.server_name,
                 "connected": self._connected, "connected_since": self._connected_since,
                 "last_error": self._last_error, "last_error_at": self._last_error_at}
 
@@ -177,13 +194,19 @@ class HubLink:
             logger.exception("Blad obslugi zmiany stanu polaczenia z hubem")
 
     async def _session(self, groups: tuple[str, ...]) -> None:
+        tls = self._tls or TlsFiles(
+            root_ca=(self._tls_dir / "hub-ca.pem").read_bytes(),
+            cert_chain=(self._tls_dir / "tls.crt").read_bytes(),
+            key=(self._tls_dir / "tls.key").read_bytes())
+        if not self._server_name:
+            host, _, port = self._address.rpartition(":")
+            self._resolved_name = await discover_server_name(
+                host.strip("[]"), int(port), tls.root_ca, tls.cert_chain, tls.key)
         creds = grpc.ssl_channel_credentials(
-            root_certificates=(self._tls_dir / "hub-ca.pem").read_bytes(),
-            private_key=(self._tls_dir / "tls.key").read_bytes(),
-            certificate_chain=(self._tls_dir / "tls.crt").read_bytes())
+            root_certificates=tls.root_ca, private_key=tls.key, certificate_chain=tls.cert_chain)
         channel = grpc.aio.secure_channel(
             self._address, creds,
-            options=[("grpc.ssl_target_name_override", self._server_name),
+            options=[("grpc.ssl_target_name_override", self.server_name),
                      ("grpc.max_receive_message_length", MAX_RECEIVE_BYTES)],
             compression=grpc.Compression.Gzip)
         queue: asyncio.Queue = asyncio.Queue()

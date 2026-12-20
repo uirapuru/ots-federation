@@ -60,3 +60,13 @@ def write_identity(directory: Path, material: OtsMaterial, group: str = "FED-AAA
     key.write_text(material.client.key_pem)
     ca.write_text(material.ca.cert_pem)
     return GroupIdentity(cert, key, ca)
+
+
+@lru_cache(maxsize=None)
+def peer_material(server_cn: str = "takserver", dns_names: tuple[str, ...] = ("peer.example",)) -> HubMaterial:
+    """Partner TAK Server style material: server cert with the given CN and SANs."""
+    ca = pki.generate_ca("test partner CA")
+    server = pki.issue_cert(ca, server_cn, server=True, dns_names=list(dns_names))
+    client_ca = pki.generate_ca("OTS Federation CA alfa")
+    client = pki.issue_cert(client_ca, "fed-alfa", server=False)
+    return HubMaterial(ca, server, client_ca, client)

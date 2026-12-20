@@ -6,9 +6,9 @@ import pytest
 from tests.daemon import pki
 from ots_federation_daemon.proto import fig_pb2
 from ots_federation_daemon.backoff import Backoff
-from ots_federation_daemon.hub_link import MAX_RECEIVE_BYTES, HubLink, HubUnavailable
+from ots_federation_daemon.hub_link import MAX_RECEIVE_BYTES, HubLink, HubUnavailable, TlsFiles
 from tests.daemon.fake_hub import start_fake_hub, wait_until
-from tests.daemon.tls_material import HUB_NAME, hub_material, write_sidecar_tls
+from tests.daemon.tls_material import HUB_NAME, hub_material, peer_material, write_sidecar_tls
 
 
 def event(uid):
@@ -362,3 +362,66 @@ def test_send_rol_without_hub_raises_hub_unavailable(tmp_path):
     link = make_link(tmp_path / "tls", 1, [])
     with pytest.raises(HubUnavailable):
         asyncio.run(link.send_rol(rol()))
+
+
+def direct_link(port, material, received, **kwargs):
+    async def on_event(ev):
+        received.append(ev)
+
+    tls = TlsFiles(root_ca=material.hub_ca.cert_pem.encode(),
+                   cert_chain=(material.client.cert_pem + material.client_ca.cert_pem).encode(),
+                   key=material.client.key_pem.encode())
+    return HubLink(address=f"127.0.0.1:{port}", server_name=kwargs.pop("server_name", ""),
+                   env="alfa", tls=tls, kind="outbound", on_event=on_event,
+                   backoff=Backoff((0.1,)), **kwargs)
+
+
+def test_direct_link_uses_explicit_tls_files():
+    async def scenario():
+        material = hub_material()
+        server, port, hub = await start_fake_hub(material)
+        received = []
+        link = direct_link(port, material, received, server_name=HUB_NAME)
+        link.configure(["FED-AAAA"])
+        task = asyncio.create_task(link.run())
+        try:
+            await wait_until(lambda: link.connected)
+            assert link.kind == "outbound"
+            await link.send(event("out-1"))
+            await wait_until(lambda: [e.event.uid for e in hub.received] == ["out-1"])
+        finally:
+            await stop(task, server)
+
+    asyncio.run(scenario())
+
+
+def test_direct_link_discovers_name_when_empty():
+    async def scenario():
+        material = peer_material()
+        server, port, _ = await start_fake_hub(material)
+        link = direct_link(port, material, [])
+        link.configure(["FED-AAAA"])
+        task = asyncio.create_task(link.run())
+        try:
+            await wait_until(lambda: link.connected)
+            assert link.status()["server_name"] == "peer.example"
+        finally:
+            await stop(task, server)
+
+    asyncio.run(scenario())
+
+
+def test_direct_link_announces_group_and_labels():
+    async def scenario():
+        material = peer_material()
+        server, port, hub = await start_fake_hub(material)
+        link = direct_link(port, material, [])
+        link.configure(["FED-AAAA", "LABEL-1"])
+        task = asyncio.create_task(link.run())
+        try:
+            await wait_until(lambda: hub.announced)
+            assert hub.announced[0] == ["FED-AAAA", "LABEL-1"]
+        finally:
+            await stop(task, server)
+
+    asyncio.run(scenario())
