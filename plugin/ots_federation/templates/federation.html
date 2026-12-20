@@ -91,6 +91,7 @@
     <input type="text" id="n-incoming" maxlength="64" placeholder="{{ t.incoming_default }}">
     <label>{{ t.viewers }}</label>
     <div id="n-viewers" class="grid"></div>
+    <div class="muted">{{ t.viewers_reconnect_hint }}</div>
     <div style="margin-top:12px"><button type="submit" class="primary" id="n-submit">{{ t.create }}</button></div>
   </form>
 </section>
@@ -366,6 +367,7 @@
     card.appendChild(el("label", {text: T.viewers}));
     var viewers = checkboxes(el("div", {class: "grid"}), s.users, f.viewers);
     card.appendChild(viewers);
+    card.appendChild(el("div", {class: "muted", text: T.viewers_reconnect_hint}));
     card.appendChild(el("label", {text: T.partner_groups}));
     var partnerGroups = el("input", {type: "text", value: f.partner_groups.join(", ")});
     card.appendChild(partnerGroups);

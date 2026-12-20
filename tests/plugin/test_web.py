@@ -840,3 +840,13 @@ def test_new_texts_have_both_languages(client_admin):
     polish = client_admin.get("/ui", **{"Accept-Language": "pl"}).get_data(as_text=True)
     for key in ("link_direct", "who_connects", "server_role", "partner_details", "partner_ca_hint"):
         assert str(escape(MESSAGES["en"][key])) in english and str(escape(MESSAGES["pl"][key])) in polish, key
+
+
+def test_reconnect_hint_in_both_languages_on_the_screen(client_admin):
+    # OTS 1.8.3 assigns a device's groups on its first event: connected devices need a reconnect.
+    assert MESSAGES["en"]["viewers_reconnect_hint"] and MESSAGES["pl"]["viewers_reconnect_hint"]
+    assert MESSAGES["en"]["viewers_reconnect_hint"] != MESSAGES["pl"]["viewers_reconnect_hint"]
+    english = client_admin.get("/ui", **{"Accept-Language": "en"}).get_data(as_text=True)
+    polish = client_admin.get("/ui", **{"Accept-Language": "pl"}).get_data(as_text=True)
+    assert str(escape(MESSAGES["en"]["viewers_reconnect_hint"])) in english
+    assert str(escape(MESSAGES["pl"]["viewers_reconnect_hint"])) in polish
