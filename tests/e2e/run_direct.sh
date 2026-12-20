@@ -37,6 +37,7 @@ export E2E_NETWORK="${E2E_NETWORK:-ofd-net}"
 NET="${E2E_SUBNET_PREFIX:-10.231}"
 SIDES=(a b c)
 TAK=0
+OWN_NETWORK=0
 docker image inspect "${E2E_TAKSERVER_IMAGE}" > /dev/null 2>&1 && TAK=1
 
 compose() {  # compose <a|b|c> <args...>
@@ -74,7 +75,8 @@ cleanup() {
         fi
         compose_tak down -v --remove-orphans > /dev/null 2>&1 || true
     fi
-    docker network rm "${E2E_NETWORK}" > /dev/null 2>&1 || true
+    # Sieć usuwamy tylko wtedy, gdy założył ją ten skrypt.
+    [ "${OWN_NETWORK}" = "1" ] && { docker network rm "${E2E_NETWORK}" > /dev/null 2>&1 || true; }
     if [ "${OWN_WORK}" = "1" ]; then
         # Pliki OTS należą do uid 1000 z obrazu, pliki TAK do uid TAK Servera; sprzątamy je kontenerem.
         rm -rf "${WORK}" 2> /dev/null || docker run --rm -v "${WORK}:/w" --user 0 --entrypoint sh \
@@ -90,8 +92,10 @@ trap cleanup EXIT
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     "${ROOT}/scripts/build.sh" --images > "${WORK}/build.log" 2>&1 || { tail -n 30 "${WORK}/build.log"; exit 1; }
 fi
-docker network inspect "${E2E_NETWORK}" > /dev/null 2>&1 \
-    || docker network create --subnet "${NET}.0.0/24" "${E2E_NETWORK}" > /dev/null
+if ! docker network inspect "${E2E_NETWORK}" > /dev/null 2>&1; then
+    docker network create --subnet "${NET}.0.0/24" "${E2E_NETWORK}" > /dev/null
+    OWN_NETWORK=1
+fi
 
 pids=()
 for side in "${SIDES[@]}"; do

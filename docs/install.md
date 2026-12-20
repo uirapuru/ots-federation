@@ -180,7 +180,10 @@ W wbudowanej federacji OTS (`/api/federation/*`) administrator partnera robi to:
    i `auth_token_type` (pole wymagane, np. `automatic`), z `enabled: false` oraz z `federate_id` federata z kroku 3.
 5. Przypisuje grupę do połączenia dla kierunków IN i OUT (`PUT /api/federation/groups`). Nazwa grupy OUT
    musi równać się jednej z naszych `partner_groups`. Bez `automatic_group_mapping` OTS nie odwzorowuje etykiet.
-6. Włącza połączenie (`PATCH /api/federation`, `enabled: true`).
+6. Włącza połączenie (`PATCH /api/federation`, `enabled: true`) kilka sekund po tym, jak federacja
+   przychodząca pojawi się na naszym ekranie wtyczki. Nasz demon czyta konfigurację co 5 s, a OTS 1.8.3
+   nie ponawia nieudanego pierwszego połączenia. Jeśli połączenie nie wstało, administrator wyłącza je
+   i włącza ponownie.
 
 Po dłuższym wyłączeniu naszego serwera `fed_daemon` OTS 1.8.3 nie łączy się sam (zob. znane ograniczenia).
 
@@ -215,7 +218,7 @@ Scenariusze:
 Obrazu TAK Servera nie ma w repozytorium. Skrypt używa lokalnego obrazu ze zmiennej
 `E2E_TAKSERVER_IMAGE` (domyślnie `taklab/takserver:5.8-RELEASE-75`). Bez tego obrazu
 scenariusze 2 i 3 kończą się linią `SKIP`. Próba kończy się linią `E2E DIRECT OK` albo kodem 1.
-Na koniec skrypt usuwa kontenery, wolumeny, sieć `ofd-net` i katalog danych.
+Na koniec skrypt usuwa kontenery, wolumeny i katalog danych oraz sieć `ofd-net`, jeśli sam ją założył.
 
 TAK Server 5.8 przy pierwszym starcie czasem kończy się błędem `FileAlreadyExistsException:
 TAKIgniteConfig.xml` i nie przyjmuje połączeń. Skrypt wykrywa ten błąd w dzienniku i raz

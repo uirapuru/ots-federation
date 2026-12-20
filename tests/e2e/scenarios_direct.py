@@ -136,15 +136,15 @@ class DirectRun(Run):
             print(f"--- {side}: drops {json.dumps(drops)[:3000]}")
 
     def two_way(self, name: str, remote: str, base_lat: float) -> None:
-        """remote's positions reach alfa, alfa's positions reach remote (each at least 4 of 5)."""
+        """remote's positions reach alfa, alfa's positions reach remote (5 of 5 each)."""
         start, sent = self.send_positions(remote, 5, 2.0, base_lat)
         time.sleep(6)
         got = self.got_lats("alfa", remote, start) & sent
-        self.check(f"{name}: {remote} positions reach alfa (A)", len(got) >= 4, f"{len(got)} of 5")
+        self.check(f"{name}: {remote} positions reach alfa (A)", len(got) == 5, f"{len(got)} of 5")
         start, sent = self.send_positions("alfa", 5, 2.0, base_lat + 0.5)
         time.sleep(6)
         got = self.got_lats(remote, "alfa", start) & sent
-        self.check(f"{name}: alfa positions reach {remote}", len(got) >= 4, f"{len(got)} of 5")
+        self.check(f"{name}: alfa positions reach {remote}", len(got) == 5, f"{len(got)} of 5")
 
     # -- scenario 1: OTS <-> OTS without a hub ----------------------------------------------
 

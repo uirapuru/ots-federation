@@ -48,12 +48,12 @@ Na ten czas składają się:
 - 30 s przerwy w wysyłce po połączeniu. Demon czeka, aż partner też połączy się z hubem,
   i dopiero wtedy wysyła zaległe wiadomości. Czas ustawia stała `FLUSH_HOLD_S` w kodzie demona.
 
-## Nowy widz widzi dane partnera dopiero po ponownym połączeniu
+## Połączone urządzenia widzą nową federację dopiero po ponownym połączeniu
 
-OTS 1.8.3 ustala grupy urządzenia (ATAK) raz, przy jego pierwszym zdarzeniu po połączeniu.
-Konto dodane do widzów federacji, gdy jego urządzenie jest już połączone, nie dostaje danych
-partnera. Dane przychodzą po ponownym połączeniu urządzenia z OTS. Próba etapu 2 łączy więc
-konto `alfa` ponownie po założeniu każdej nowej federacji.
+Po dodaniu federacji albo widza urządzenia ATAK, które są już połączone z OTS, widzą dane
+partnera dopiero po ponownym połączeniu. OTS 1.8.3 przypisuje urządzeniu grupy raz, przy jego
+pierwszym zdarzeniu po połączeniu. Wtyczka nie wymusza ponownego połączenia urządzeń.
+Ekran wtyczki pokazuje tę informację przy liście widzów.
 
 Nowe połączenie otwórz dopiero wtedy, gdy OTS odnotował rozłączenie starego. W próbie OTS
 zamknął nowe połączenie z tym samym UID 2–3 s po tym, jak odnotował rozłączenie starego,
@@ -108,21 +108,23 @@ nie zrestartuje OTS albo nie przełączy (wyłączy i włączy) połączenia fed
 restarcie (kilka sekund) OTS łączy się sam. Po stronie TAK Servera nie ma tego problemu:
 łączy się ponownie co `reconnectInterval`, także po przerwie 45 s.
 
-### OTS 1.8.3 nie ponawia połączenia po nieudanym pierwszym uzgodnieniu TLS
+### Nowa federacja przychodząca działa po najwyżej 5 s
 
-Gdy pierwsze połączenie `fed_daemon` OTS 1.8.3 kończy się błędem TLS, proces `fed_daemon` się
-kończy i nie próbuje ponownie. Tak się dzieje, gdy administrator OTS włączy połączenie, zanim
-nasz demon wczyta nową federację przychodzącą. Demon czyta zmiany co 5 s. Próba z 20 XII 2026
-(`tests/e2e/run_direct.sh`) pokazała w dzienniku demona `CERTIFICATE_VERIFY_FAILED`, a w OTS
-`Federation connection ofd-a is shutting down...` bez kolejnych prób.
+Nasz demon czyta swoją konfigurację co 5 s. Nową federację przychodzącą przyjmuje więc po
+najwyżej 5 s od jej założenia na ekranie wtyczki. Wcześniejsze połączenie partnera kończy się
+błędem TLS.
 
-Kolejność dla administratorów:
+OTS 1.8.3 nie ponawia nieudanego pierwszego połączenia: proces `fed_daemon` się kończy.
+Próba z 20 XII 2026 (`tests/e2e/run_direct.sh`) pokazała w dzienniku demona
+`CERTIFICATE_VERIFY_FAILED`, a w OTS `Federation connection ofd-a is shutting down...` bez
+kolejnych prób. Administrator OTS włącza więc połączenie kilka sekund po tym, jak nasza
+federacja pojawi się na ekranie wtyczki. Jeśli włączył je za wcześnie, wyłącza je i włącza ponownie.
 
-1. Załóż federację przychodzącą na ekranie wtyczki.
-2. Poczekaj, aż federacja pojawi się w diagnostyce wtyczki (najwyżej 5 s).
-3. Dopiero wtedy administrator OTS włącza połączenie.
+### Liczniki usuniętej federacji zostają w diagnostyce
 
-Jeśli połączenie nie wstało, administrator OTS wyłącza je i włącza ponownie.
+Po usunięciu federacji jej liczniki (`/diag`, sekcja `counters`) nadal są widoczne. W próbie
+z 20 XII 2026 liczniki usuniętej federacji zostały do końca próby, bez restartu demona.
+Federacja nie ma już łącza ani ruchu, zostają tylko stare wartości.
 
 ### Jedno odrzucone zdarzenie na początku sesji TAK Servera
 
