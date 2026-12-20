@@ -395,6 +395,30 @@ def test_direct_link_uses_explicit_tls_files():
     asyncio.run(scenario())
 
 
+def test_connected_log_names_partner_for_direct_link_and_hub_for_hub(tmp_path, caplog):
+    async def connect(link, server):
+        link.configure(["FED-AAAA"])
+        task = asyncio.create_task(link.run())
+        try:
+            await wait_until(lambda: link.connected)
+        finally:
+            await stop(task, server)
+
+    async def scenario():
+        material = hub_material()
+        server, port, _ = await start_fake_hub(material)
+        await connect(direct_link(port, material, [], server_name=HUB_NAME), server)
+        server, port, _ = await start_fake_hub(material)
+        await connect(make_link(write_sidecar_tls(tmp_path / "tls", material), port, []), server)
+
+    with caplog.at_level("INFO", logger="ots_federation_daemon.hub_link"):
+        asyncio.run(scenario())
+    lines = [r.getMessage() for r in caplog.records if "FED-AAAA" in r.getMessage()]
+    assert lines[0].startswith("Connected to partner 127.0.0.1:")
+    assert "hub" not in lines[0]
+    assert lines[1].startswith("Polaczono z hubem 127.0.0.1:")
+
+
 def test_direct_link_discovers_name_when_empty():
     async def scenario():
         material = peer_material()

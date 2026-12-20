@@ -241,7 +241,10 @@ class HubLink:
             self._connected_since = self._wall_clock()
             connected_at = loop.time()
             self._notify(True)
-            logger.info("Polaczono z hubem %s, grupy: %s", self._address, ", ".join(groups))
+            if self.kind == "hub":
+                logger.info("Polaczono z hubem %s, grupy: %s", self._address, ", ".join(groups))
+            else:
+                logger.info("Connected to partner %s, groups: %s", self._address, ", ".join(groups))
             tasks.append(asyncio.create_task(self._health(stub)))
             changed = asyncio.create_task(self._changed.wait())
             try:
