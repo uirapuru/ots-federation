@@ -127,6 +127,7 @@ class Harness:
                                     admin=self.admin, clock=self.clock, verify_delay_s=0.0,
                                     wall_clock=lambda: 1_791_626_400.0 + self.clock.now)
         self.metrics.set_groups([GROUP])
+        self.bridge.hub_groups = {GROUP}
         self.bridge.set_groups({GROUP: SimpleNamespace(cert="c", key="k", ca="ca")}, {GROUP: Scope(all=True)}, configured=configured)
 
     async def _send(self, group, program):
@@ -478,6 +479,7 @@ def test_delete_after_restart_relies_on_creator_uid():
 def test_incoming_rol_rejections(program, reason):
     h = Harness()
     h.metrics.set_groups([GROUP, "FED-BBBB"])
+    h.bridge.hub_groups = {GROUP, "FED-BBBB"}
     assert run_rol(h, program) == reason
     assert h.marti.calls == []
 
@@ -1059,3 +1061,14 @@ def test_refresh_with_rol_unsupported_link_counts_one_drop():
     asyncio.run(h.bridge.refresh())
     assert h.value("fed_sidecar_dropped_total", group=GROUP, reason="rol_unsupported") == 1
     assert h.metrics.drops.latest(1)[0]["direction"] == "out"
+
+
+def test_hub_rol_reaches_only_hub_groups():
+    """A configured group that is not an active hub federation (e.g. a direct one without its
+    partner CA, so without labels) is known to the metrics but never reachable from the hub."""
+    h = Harness()
+    h.bridge.hub_groups = set()
+    assert run_rol(h, incoming("create", "mission", metadata("op-h"))) == "group"
+    assert "op-h" not in h.marti.missions
+    h.bridge.hub_groups = {GROUP}
+    assert run_rol(h, incoming("create", "mission", metadata("op-h"))) is None

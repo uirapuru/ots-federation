@@ -787,6 +787,7 @@ class BridgeHarness(Harness):
                                     marti_factory=lambda g, i: self.marti, admin=FakeAdmin(self.marti),
                                     clock=self.clock, wall_clock=lambda: WALL_BASE + self.clock.now)
         self.bridge.set_groups({"FED-AAAA": object()}, {"FED-AAAA": Scope(all=True)})
+        self.bridge.hub_groups = {"FED-AAAA"}
         self.router.set_bridge(self.bridge)
 
     def mission_out(self, cot: bytes, *, sender=LOCAL, group="FED-AAAA"):

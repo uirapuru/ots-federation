@@ -324,6 +324,7 @@ class Sidecar:
         direct_labels = {group: tuple(peer.entry.partner_groups) for group, peer in snapshot.direct.items()}
         self.router.set_direct_labels(direct_labels)
         self.bridge.direct_labels = dict(direct_labels)
+        self.bridge.hub_groups = set(snapshot.hub_groups)
         # partners first: a group that stopped being inbound cannot register a session
         # while the outbound clients are being rebuilt (awaits below)
         self.server_role.set_partners(snapshot)

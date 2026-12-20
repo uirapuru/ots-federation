@@ -131,6 +131,8 @@ class MissionBridge:
         self.aliases: dict[str, str] = {}
         # direct federation group -> partner group labels (set by Sidecar.apply)
         self.direct_labels: dict[str, tuple[str, ...]] = {}
+        # active hub federations, the only groups a ROL from the hub may reach (set by Sidecar.apply)
+        self.hub_groups: set[str] = set()
 
     async def _send(self, group: str, program: fig_pb2.ROL) -> None:
         labels = self.direct_labels.get(group)
@@ -488,8 +490,9 @@ class MissionBridge:
             if bound is not None:
                 groups = [bound] if bound in known else []
             else:
-                # the hub never reaches a direct federation's group
-                groups = incoming_groups(program, known - set(self.direct_labels), self.aliases)
+                # the hub never reaches a direct federation's group (same set as the router)
+                hub_groups = (known & self.hub_groups) - set(self.direct_labels)
+                groups = incoming_groups(program, hub_groups, self.aliases)
             if not groups:
                 return self._drop(UNKNOWN_GROUP, "group")
             group = groups[0]

@@ -1132,6 +1132,7 @@ def test_hub_link_registered_for_hub_groups_only(tmp_path):
         assert sidecar.links.get("FED-BBBB") is None
         assert sidecar.router._direct_labels == {"FED-DDDD": ("p_FED-DDDD",)}
         assert sidecar.bridge.direct_labels == {"FED-DDDD": ("p_FED-DDDD",)}
+        assert sidecar.bridge.hub_groups == {"FED-AAAA"}
 
     asyncio.run(scenario())
 
