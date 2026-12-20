@@ -11,6 +11,7 @@ from ots_federation_daemon import main as sidecar_main
 from ots_federation_daemon.config import DirectPeer, GroupIdentity, Snapshot
 from ots_federation_daemon.federations import FederationEntry, Scope
 from ots_federation_daemon.hub_link import HubUnavailable
+from ots_federation_daemon.links import LinkUnavailable
 from ots_federation_daemon.metrics import Metrics
 from ots_federation_daemon.missions import MissionRecord
 from ots_federation_daemon.rabbit import QUEUE_ARGUMENTS
@@ -24,6 +25,8 @@ POSITION = (Path(__file__).parent / "data" / "cot" / "position.xml").read_text()
 
 
 class FakeHub:
+    kind = "hub"
+
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self.configured = []
@@ -372,8 +375,8 @@ def test_sidecar_without_hub_has_no_hub_link(tmp_path):
     assert sidecar.hub is None
     status = sidecar.status()
     assert status["hub"]["connected"] is False
-    with pytest.raises(HubUnavailable):
-        asyncio.run(sidecar._send_to_hub(object()))
+    with pytest.raises(LinkUnavailable):
+        asyncio.run(sidecar.links.send("FED-AAAA", object()))
 
 
 @pytest.mark.parametrize("broken", [{"FED_ENV_NAME": ""}, {"FED_OTS_COT_SSL_PORT": "abc"}])
@@ -1087,3 +1090,123 @@ def test_run_retries_settings_until_password_file_appears(tmp_path):
 
     asyncio.run(scenario())
     assert started and started[0].ots_admin_password == "pw"
+
+
+# --- stage 2: per-federation links ---
+
+def mixed_snapshot(tmp_path, hub=("FED-AAAA", "FED-BBBB"), direct=("FED-DDDD",)):
+    entries = tuple(FederationEntry(g, g.lower(), "nts", Scope(groups=("x",))) for g in hub) + tuple(
+        FederationEntry(g, g.lower(), "nts", Scope(groups=("x",)), partner_groups=("p_" + g,),
+                        link="direct", direction="inbound") for g in direct)
+    identities = {e.group: GroupIdentity(tmp_path / f"{e.group}.pem", tmp_path / f"{e.group}.key",
+                                         tmp_path / "ca.pem") for e in entries}
+    peers = {e.group: DirectPeer(e, b"pem") for e in entries if e.link == "direct"}
+    return Snapshot(entries, identities, "t1", peers)
+
+
+class FakeDirectLink:
+    kind = "outbound"
+
+    def __init__(self):
+        self.connected = False
+        self.sent = []
+
+    async def send(self, event):
+        self.sent.append(event)
+
+    async def send_rol(self, program):
+        self.sent.append(program)
+
+    def status(self):
+        return {"address": "partner:9102"}
+
+
+def test_hub_link_registered_for_hub_groups_only(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(mixed_snapshot(tmp_path))
+        assert sidecar.links.get("FED-AAAA") is sidecar.hub
+        assert sidecar.links.get("FED-BBBB") is sidecar.hub
+        assert sidecar.links.get("FED-DDDD") is None
+        await sidecar.apply(mixed_snapshot(tmp_path, hub=("FED-AAAA",)))
+        assert sidecar.links.get("FED-BBBB") is None
+        assert sidecar.router._direct_labels == {"FED-DDDD": ("p_FED-DDDD",)}
+        assert sidecar.bridge.direct_labels == {"FED-DDDD": ("p_FED-DDDD",)}
+
+    asyncio.run(scenario())
+
+
+def test_hold_is_per_group(tmp_path):
+    async def scenario():
+        sidecar, channel, clock = make_with_clock(tmp_path)
+        await sidecar.apply(mixed_snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        sidecar.hub.connected = True
+        await sidecar.sync_consumers()
+        a, b, d = (channel.queues[f"fed.{g}"] for g in ("FED-AAAA", "FED-BBBB", "FED-DDDD"))
+        # the direct group has no link yet: only its own queue is held
+        assert a.consumer is not None and b.consumer is not None and d.consumer is None
+        assert value(sidecar, "fed_sidecar_link_connected", group="FED-AAAA") == 1
+        assert value(sidecar, "fed_sidecar_link_connected", group="FED-DDDD") == 0
+        sidecar.router.set_scopes({g: Scope(all=True) for g in ("FED-AAAA", "FED-BBBB", "FED-DDDD")})
+        message = FakeMessage(local_body())
+        await sidecar.on_outgoing("FED-DDDD", message)
+        assert message.nacked is True and not message.acked
+        await sidecar.sync_consumers()
+        assert a.consumer is not None and b.consumer is not None
+        # a timeout on one hub group holds that group's queue only
+        sidecar.hub.error = HubUnavailable("timeout")
+        await sidecar.on_outgoing("FED-AAAA", FakeMessage(local_body()))
+        await sidecar.sync_consumers()
+        assert a.consumer is None and b.consumer is not None
+        sidecar.hub.error = None
+        clock.now += 5.1
+        await sidecar.sync_consumers()
+        assert a.consumer is not None
+
+    asyncio.run(scenario())
+
+
+def test_flush_hold_per_link(tmp_path):
+    async def scenario():
+        sidecar, channel, clock = make_with_clock(tmp_path)
+        await sidecar.apply(mixed_snapshot(tmp_path))
+        await sidecar.open_rabbit()
+        sidecar.hub.connected = True
+        sidecar._on_hub_state(True)
+        clock.now += 30.1
+        await sidecar.sync_consumers()
+        a, d = channel.queues["fed.FED-AAAA"], channel.queues["fed.FED-DDDD"]
+        assert a.consumer is not None and d.consumer is None
+        link = FakeDirectLink()
+        sidecar.links.set("FED-DDDD", link)
+        link.connected = True
+        sidecar._on_link_state("FED-DDDD", True)
+        await sidecar.sync_consumers()
+        # the new direct link waits FLUSH_HOLD_S; the hub groups keep flowing
+        assert a.consumer is not None and d.consumer is None
+        clock.now += 30.1
+        await sidecar.sync_consumers()
+        assert d.consumer is not None
+        # a hub reconnect restarts the hold of hub groups only
+        sidecar._on_hub_state(False)
+        sidecar._on_hub_state(True)
+        await sidecar.sync_consumers()
+        assert a.consumer is None and d.consumer is not None
+
+    asyncio.run(scenario())
+
+
+def test_status_lists_links(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        await sidecar.apply(mixed_snapshot(tmp_path, direct=("FED-DDDD", "FED-EEEE")))
+        sidecar.hub.connected = True
+        sidecar.links.set("FED-EEEE", FakeDirectLink())
+        links = sidecar.status()["links"]
+        assert links["FED-AAAA"] == {"kind": "hub", "connected": True}
+        assert links["FED-BBBB"] == {"kind": "hub", "connected": True}
+        assert links["FED-DDDD"] == {"kind": "inbound", "connected": False}
+        assert links["FED-EEEE"] == {"kind": "outbound", "connected": False, "address": "partner:9102"}
+
+    asyncio.run(scenario())

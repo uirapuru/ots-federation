@@ -24,6 +24,12 @@ idzie do mostu; osobna petla co REFRESH_S porownuje liste misji
 administratora OTS (FED_OTS_ADMIN_PASSWORD) z pamiecia mostu. Wylaczenie
 missions usuwa kolejke misji i pamiec mostu grupy, ale nie rusza ruchu CoT
 ani strumieni huba.
+
+Stage 2: every group has its own link in LinkTable (the hub link is registered
+under each hub group; direct links are registered by their own code). Holds
+are per group: LinkUnavailable holds only the group whose message failed, and
+FLUSH_HOLD_S after a link (re)connects applies only to that link's groups. A
+group without a connected link keeps its queue paused without affecting others.
 """
 
 import asyncio
@@ -41,7 +47,8 @@ from ots_federation_daemon.federations import Scope
 from ots_federation_daemon.config import ConfigWatcher, GroupIdentity, Snapshot
 from ots_federation_daemon.diagnostics import certificates, iso, probe_hub
 from ots_federation_daemon.proto import fig_pb2
-from ots_federation_daemon.hub_link import HubLink, HubUnavailable
+from ots_federation_daemon.hub_link import HubLink
+from ots_federation_daemon.links import LinkTable, LinkUnavailable
 from ots_federation_daemon.marti import MartiClient, OtsAdminClient
 from ots_federation_daemon.metrics import UNKNOWN_GROUP, Metrics
 from ots_federation_daemon.missions import REFRESH_S, MissionBridge
@@ -172,7 +179,8 @@ class Sidecar:
         self._socket_factory = socket_factory
         self._connect_rabbit = connect_rabbit
         self._watcher = ConfigWatcher(settings.config_dir, settings.tls_dir, settings.users_dir)
-        self.router = Router(settings.env, metrics, hub_send=self._send_to_hub,
+        self.links = LinkTable()
+        self.router = Router(settings.env, metrics, link_send=self.links.send,
                              socket_submit=self._submit, bind_dms=self._bind_dms,
                              unbind_dms=self._unbind_dms)
         self._clock = clock
@@ -186,7 +194,7 @@ class Sidecar:
                            "wyjda dopiero po t-x-m-n (bez listy co %.0f s)", REFRESH_S)
         marti_host, marti_port = settings.ots_marti_host, settings.marti_port
         self.bridge = MissionBridge(
-            settings.env, metrics, hub_send_rol=self._send_rol_to_hub,
+            settings.env, metrics, link_send_rol=self.links.send_rol,
             marti_factory=lambda group, identity: MartiClient(identity, host=marti_host,
                                                                 port=marti_port),
             admin=admin, clock=clock)
@@ -194,9 +202,12 @@ class Sidecar:
         self._mission_pipes: dict[str, MissionPipe] = {}
         self._missions: list[str] = []
         self._last_refresh: float | None = None
-        # wstrzymanie pobierania po HubUnavailable i po polaczeniu z hubem (czas z clock)
-        self._hold_until: float | None = None
-        self._flush_after: float | None = None
+        # per-group consumer holds (clock time): after LinkUnavailable and after a link connects
+        self._hold_until: dict[str, float] = {}
+        self._flush_after: dict[str, float] = {}
+        # end of the hub's flush hold, inherited by hub groups added later
+        self._hub_flush_after: float | None = None
+        self._hub_groups: list[str] = []
         self.hub = (hub_factory(address=settings.hub_address,
                                 server_name=settings.hub_server_name,
                                 env=settings.env, tls_dir=settings.tls_dir,
@@ -289,6 +300,13 @@ class Sidecar:
         # configured: etykiety metryk takze dla grup bez tozsamosci
         self.router.set_groups(wanted, configured=snapshot.configured, aliases=snapshot.aliases)
         self.bridge.aliases = dict(snapshot.aliases)
+        direct_labels = {group: tuple(peer.entry.partner_groups) for group, peer in snapshot.direct.items()}
+        self.router.set_direct_labels(direct_labels)
+        self.bridge.direct_labels = dict(direct_labels)
+        self._register_hub_link(snapshot.hub_groups)
+        for group in [g for g in (*self._hold_until, *self._flush_after) if g not in wanted]:
+            self._hold_until.pop(group, None)
+            self._flush_after.pop(group, None)
         self._active = list(wanted)
         # grupy misji sa podzbiorem aktywnych; wylaczenie missions nie rusza ruchu CoT
         missions = list(snapshot.missions)
@@ -327,15 +345,39 @@ class Sidecar:
         self._state_dirty.set()
         return connection
 
+    def _register_hub_link(self, hub_groups: list[str]) -> None:
+        """The hub link serves every active hub group; groups that left the hub lose it."""
+        if self.hub is None:
+            hub_groups = []
+        for group in self._hub_groups:
+            if group not in hub_groups and self.links.get(group) is self.hub:
+                self.links.set(group, None)
+                self._hold_until.pop(group, None)
+                self._flush_after.pop(group, None)
+        for group in hub_groups:
+            if group not in self._hub_groups and self._hub_flush_after is not None:
+                self._flush_after[group] = self._hub_flush_after
+            self.links.set(group, self.hub)
+        self._hub_groups = list(hub_groups)
+
+    def _link_connected(self, group: str) -> bool:
+        link = self.links.get(group)
+        return link is not None and bool(link.connected)
+
+    def _consumable(self, group: str, now: float) -> bool:
+        if not self._link_connected(group):
+            return False
+        return now >= self._hold_until.get(group, now) and now >= self._flush_after.get(group, now)
+
     async def sync_consumers(self) -> None:
         connected = self.hub.connected if self.hub is not None else False
         self._metrics.hub_connected.set(1 if connected else 0)
+        for group in list(self._active):
+            self._metrics.link_connected.labels(group).set(1 if self._link_connected(group) else 0)
         now = self._clock()
-        held = ((self._hold_until is not None and now < self._hold_until)
-                or (self._flush_after is not None and now < self._flush_after))
         for group, pipe in list(self._pipes.items()):
             try:
-                if connected and not held:
+                if self._consumable(group, now):
                     await pipe.resume()
                 else:
                     await pipe.pause()
@@ -343,7 +385,7 @@ class Sidecar:
                 logger.warning("Kolejka grupy %s: %s", group, exc)
         for group, pipe in list(self._mission_pipes.items()):
             try:
-                if connected and not held:
+                if self._consumable(group, now):
                     await pipe.resume()
                 else:
                     await pipe.pause()
@@ -389,9 +431,19 @@ class Sidecar:
                 "lastErrorAt": iso(hub.get("last_error_at")),
             },
             "groups": groups,
+            "links": self._links_status(),
             "certificates": certificates(settings.tls_dir, settings.users_dir,
                                          [entry.group for entry in entries]),
         }
+
+    def _links_status(self) -> dict[str, dict]:
+        """Registered links, plus active direct federations that have no link yet."""
+        links = self.links.status()
+        snapshot = self._snapshot
+        for group, peer in (snapshot.direct.items() if snapshot is not None else ()):
+            if group not in links:
+                links[group] = {"kind": peer.entry.direction, "connected": False}
+        return links
 
     async def probe(self) -> dict:
         """Tresc POST /probe: uzgodnienie TLS z hubem tym samym certyfikatem co hub_link."""
@@ -407,9 +459,9 @@ class Sidecar:
             await self.router.handle_outgoing(
                 group, message.body, from_dms=message.exchange == DMS_EXCHANGE,
                 source_group=key[:-len(".OUT")] if key.endswith(".OUT") and key != ".OUT" else None)
-        except HubUnavailable as exc:
-            logger.warning("Hub nie przyjal wiadomosci grupy %s: %s - oddaje ja do kolejki", group, exc)
-            self._hold_until = self._clock() + HOLD_AFTER_UNAVAILABLE_S
+        except LinkUnavailable as exc:
+            logger.warning("Link of group %s did not accept the message: %s - requeueing it", group, exc)
+            self._hold_until[group] = self._clock() + HOLD_AFTER_UNAVAILABLE_S
             pipe = self._pipes.get(group)
             if pipe is not None:
                 with suppress(Exception):
@@ -426,9 +478,10 @@ class Sidecar:
         """Wiadomosc z kolejki fed.<grupa>.missions; ta sama polityka co on_outgoing."""
         try:
             await self.router.handle_mission_outgoing(group, message.body)
-        except HubUnavailable as exc:
-            logger.warning("Hub nie przyjal wiadomosci misji grupy %s: %s - oddaje ja do kolejki", group, exc)
-            self._hold_until = self._clock() + HOLD_AFTER_UNAVAILABLE_S
+        except LinkUnavailable as exc:
+            logger.warning("Link of group %s did not accept the mission message: %s - requeueing it",
+                           group, exc)
+            self._hold_until[group] = self._clock() + HOLD_AFTER_UNAVAILABLE_S
             pipe = self._mission_pipes.get(group)
             if pipe is not None:
                 with suppress(Exception):
@@ -487,28 +540,30 @@ class Sidecar:
             await self.sync_consumers()
 
     def _on_hub_state(self, connected: bool) -> None:
+        """The hub link's state applies to every hub group."""
+        self._hub_flush_after = self._clock() + self._flush_hold if connected else None
+        self._set_links_state(self._hub_groups, connected)
+        self._metrics.hub_connected.set(1 if connected else 0)
+
+    def _on_link_state(self, group: str, connected: bool) -> None:
+        """State change of a direct link serving one group."""
+        self._set_links_state([group], connected)
+
+    def _set_links_state(self, groups: list[str], connected: bool) -> None:
         if connected:
-            # hub wrocil: zamiast wstrzymania po HubUnavailable obowiazuje FLUSH_HOLD_S,
-            # liczone od tego polaczenia (zerwanie w trakcie liczy od nowa)
-            self._hold_until = None
-            self._flush_after = self._clock() + self._flush_hold
+            # link is back: instead of the hold after LinkUnavailable, FLUSH_HOLD_S applies,
+            # counted from this connection (a drop in between restarts it)
+            until = self._clock() + self._flush_hold
+            for group in groups:
+                self._hold_until.pop(group, None)
+                self._flush_after[group] = until
             with suppress(RuntimeError):
-                # przebudzenie po uplywie wstrzymania, bez czekania na tick()
+                # wake up when the hold ends, without waiting for tick()
                 asyncio.get_running_loop().call_later(self._flush_hold, self._state_dirty.set)
         else:
-            self._flush_after = None
-        self._metrics.hub_connected.set(1 if connected else 0)
+            for group in groups:
+                self._flush_after.pop(group, None)
         self._state_dirty.set()
-
-    async def _send_to_hub(self, event) -> None:
-        if self.hub is None:
-            raise HubUnavailable("no hub configured")
-        await self.hub.send(event)
-
-    async def _send_rol_to_hub(self, program: fig_pb2.ROL) -> None:
-        if self.hub is None:
-            raise HubUnavailable("no hub configured")
-        await self.hub.send_rol(program)
 
     async def _on_rol(self, program: fig_pb2.ROL) -> None:
         # handle_rol sam liczy odrzucenia i nie zglasza wyjatkow; to tylko ostatnia zapora

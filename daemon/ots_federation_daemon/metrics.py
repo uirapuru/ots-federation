@@ -39,6 +39,9 @@ class Metrics:
         self.hub_connected = Gauge(
             "fed_sidecar_hub_connected", "1, gdy polaczenie z hubem jest gotowe",
             registry=self.registry)
+        self.link_connected = Gauge(
+            "fed_sidecar_link_connected", "1 when the federation link of the group is connected",
+            ["group"], registry=self.registry)
         self.group_ready = Gauge(
             "fed_sidecar_group_ready", "1, gdy grupa ma tozsamosc i dziala", ["group"],
             registry=self.registry)
@@ -73,7 +76,7 @@ class Metrics:
             pass
 
     def forget_group(self, group: str) -> None:
-        for gauge in (self.group_ready, self.queue_depth):
+        for gauge in (self.group_ready, self.queue_depth, self.link_connected):
             with suppress(KeyError):
                 gauge.remove(group)
 

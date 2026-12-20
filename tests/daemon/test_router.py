@@ -35,18 +35,20 @@ class Harness:
         self.metrics = Metrics()
         self.clock = Clock()
         self.sent, self.submitted, self.bound, self.unbound = [], [], [], []
+        self.sent_groups = []
         self.hub_error = None
-        self.router = Router("alfa", self.metrics, hub_send=self._send,
+        self.router = Router("alfa", self.metrics, link_send=self._send,
                              socket_submit=lambda group, cot: self.submitted.append((group, cot)),
                              bind_dms=self._bind, unbind_dms=self._unbind, clock=self.clock,
                              wall_clock=lambda: WALL_BASE + self.clock.now)
         self.router.set_groups(groups)
         self.router.set_scopes({g: Scope(all=True) for g in groups})
 
-    async def _send(self, event):
+    async def _send(self, group, event):
         if self.hub_error is not None:
             raise self.hub_error
         self.sent.append(event)
+        self.sent_groups.append(group)
 
     async def _bind(self, group, keys):
         self.bound.append((group, list(keys)))
@@ -59,8 +61,8 @@ class Harness:
         return asyncio.run(self.router.handle_outgoing(
             group, body, from_dms=from_dms, source_group=source_group))
 
-    def incoming(self, event):
-        asyncio.run(self.router.handle_incoming(event))
+    def incoming(self, event, *, group=None):
+        asyncio.run(self.router.handle_incoming(event, group=group))
 
     def value(self, name, **labels):
         return self.metrics.registry.get_sample_value(name, labels)
@@ -778,10 +780,10 @@ class BridgeHarness(Harness):
         self.marti = FakeMartiClient()
         self.rols = []
 
-        async def send_rol(program):
+        async def send_rol(group, program):
             self.rols.append(program)
 
-        self.bridge = MissionBridge("alfa", self.metrics, hub_send_rol=send_rol,
+        self.bridge = MissionBridge("alfa", self.metrics, link_send_rol=send_rol,
                                     marti_factory=lambda g, i: self.marti, admin=FakeAdmin(self.marti),
                                     clock=self.clock, wall_clock=lambda: WALL_BASE + self.clock.now)
         self.bridge.set_groups({"FED-AAAA": object()}, {"FED-AAAA": Scope(all=True)})
@@ -1134,3 +1136,85 @@ def test_incoming_objects_for_partner_mission_accepted_with_empty_scope():
     h.incoming(event)
     root = parse_event(h.submitted[-1][1])
     assert [d.get("mission") for d in root.findall("detail/marti/dest")] == ["z-partnera"]
+
+
+# --- stage 2: per-federation links ---
+
+def test_router_sends_via_group_link():
+    h = Harness(groups=("FED-AAAA", "FED-BBBB"))
+    assert h.out(sample("position"), group="FED-BBBB") is None
+    assert h.sent_groups == ["FED-BBBB"]
+    assert list(h.sent[0].federateGroups) == ["FED-BBBB"]
+
+
+def test_link_unavailable_propagates():
+    from ots_federation_daemon.links import LinkUnavailable
+    h = Harness()
+    h.hub_error = LinkUnavailable("no link")
+    with pytest.raises(LinkUnavailable):
+        h.out(sample("position"))
+
+
+def test_direct_outgoing_carries_group_and_labels():
+    h = Harness(groups=("FED-AAAA", "FED-DDDD"))
+    h.router.set_direct_labels({"FED-DDDD": ("partner_out", "second")})
+    assert h.out(sample("position"), group="FED-DDDD") is None
+    assert list(h.sent[0].federateGroups) == ["FED-DDDD", "partner_out", "second"]
+    h.clock.now += 11
+    assert h.out(sample("position"), group="FED-AAAA") is None
+    assert list(h.sent[1].federateGroups) == ["FED-AAAA"]
+
+
+def test_incoming_with_bound_group_ignores_event_labels():
+    h = Harness(groups=("FED-AAAA", "FED-DDDD"))
+    h.router.set_direct_labels({"FED-DDDD": ("partner_out",)})
+    # labels name another group (and an unknown one): the bound group wins
+    h.incoming(remote(groups=("FED-AAAA", "whatever")), group="FED-DDDD")
+    assert [group for group, _ in h.submitted] == ["FED-DDDD"]
+    h.incoming(remote(uid="R-TWO", callsign="TWO", groups=()), group="FED-DDDD")
+    assert [group for group, _ in h.submitted] == ["FED-DDDD", "FED-DDDD"]
+    h.incoming(remote(uid="R-THREE", callsign="THREE"), group="FED-ZZZZ")
+    assert len(h.submitted) == 2
+    assert h.value("fed_sidecar_dropped_total", group="-", reason="group") == 1
+
+
+def test_hub_incoming_cannot_target_direct_group():
+    h = Harness(groups=("FED-AAAA", "FED-DDDD"))
+    h.router.set_direct_labels({"FED-DDDD": ()})
+    h.incoming(remote(groups=("FED-DDDD",)))
+    assert h.submitted == []
+    assert h.value("fed_sidecar_dropped_total", group="-", reason="group") == 1
+
+
+def test_incoming_bound_group_still_rejects_collision_and_hops():
+    h = Harness(groups=("FED-AAAA", "FED-DDDD"))
+    h.router.set_direct_labels({"FED-DDDD": ()})
+    assert h.out(sample("position"), group="FED-AAAA") is None
+    h.incoming(remote(uid=LOCAL, callsign="IMPOSTOR", groups=()), group="FED-DDDD")
+    assert h.value("fed_sidecar_dropped_total", group="FED-DDDD", reason="collision") == 1
+    event = remote(groups=())
+    event.federateHops.maxHops = 1
+    event.federateHops.currentHops = 3
+    h.incoming(event, group="FED-DDDD")
+    assert h.value("fed_sidecar_dropped_total", group="FED-DDDD", reason="loop") == 1
+    h.incoming(remote(groups=(), provenance="taklab-alfa"), group="FED-DDDD")
+    assert h.value("fed_sidecar_dropped_total", group="FED-DDDD", reason="loop") == 2
+    assert h.submitted == []
+
+
+def test_bound_dm_only_to_known_member():
+    h = Harness(groups=("FED-AAAA", "FED-DDDD"))
+    h.router.set_direct_labels({"FED-DDDD": ()})
+    dm = remote_dm('<dest callsign="ALFA"/>')
+    del dm.federateGroups[:]
+    h.incoming(dm, group="FED-DDDD")
+    assert h.submitted == []
+    assert membership_drops(h, "FED-DDDD") == 1
+    # ALFA is a member of FED-AAAA only, not of the direct federation
+    assert h.out(sample("position"), group="FED-AAAA") is None
+    h.incoming(dm, group="FED-DDDD")
+    assert membership_drops(h, "FED-DDDD") == 2
+    h.clock.now += 11
+    assert h.out(sample("position"), group="FED-DDDD") is None
+    h.incoming(dm, group="FED-DDDD")
+    assert [group for group, _ in h.submitted] == ["FED-DDDD"]

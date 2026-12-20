@@ -22,7 +22,7 @@ from ots_federation_daemon.config import GroupIdentity
 from ots_federation_daemon.federations import Scope
 from ots_federation_daemon.filters import has_own_provenance, incoming_groups
 from ots_federation_daemon.convert import INCOMING_MAX_HOPS, MAX_HOPS, ConversionError, cot_millis
-from ots_federation_daemon.hub_link import HubUnavailable
+from ots_federation_daemon.links import LinkUnavailable
 from ots_federation_daemon.marti import MartiClient, MartiError, OtsAdminClient
 from ots_federation_daemon.diagnostics import drop_context, event_details, root_details
 from ots_federation_daemon.metrics import UNKNOWN_GROUP, Metrics
@@ -111,14 +111,14 @@ class _GroupState:
 
 class MissionBridge:
     def __init__(self, env: str, metrics: Metrics, *,
-                 hub_send_rol: Callable[[fig_pb2.ROL], Awaitable[None]],
+                 link_send_rol: Callable[[str, fig_pb2.ROL], Awaitable[None]],
                  marti_factory: Callable[[str, GroupIdentity], MartiClient],
                  admin: OtsAdminClient | None,
                  clock=time.monotonic, wall_clock=time.time,
                  verify_delay_s: float = VERIFY_DELAY_S) -> None:
         self._env = env
         self._metrics = metrics
-        self._send = hub_send_rol
+        self._link_send_rol = link_send_rol
         self._marti_factory = marti_factory
         self._admin = admin
         self._clock = clock
@@ -129,6 +129,15 @@ class MissionBridge:
         self._configured: set[str] | None = None
         # nazwa grupy partnera -> grupa federacji (ustawia Sidecar.apply)
         self.aliases: dict[str, str] = {}
+        # direct federation group -> partner group labels (set by Sidecar.apply)
+        self.direct_labels: dict[str, tuple[str, ...]] = {}
+
+    async def _send(self, group: str, program: fig_pb2.ROL) -> None:
+        labels = self.direct_labels.get(group)
+        if labels is not None:
+            program.ClearField("federateGroups")
+            program.federateGroups.extend([group, *labels])
+        await self._link_send_rol(group, program)
 
     # --- konfiguracja ---
 
@@ -278,7 +287,7 @@ class MissionBridge:
             return self._drop(group, "missions_off")
         try:
             return await self._outgoing(group, state, sender, root)
-        except HubUnavailable:
+        except LinkUnavailable:
             raise
         except MartiError as exc:
             logger.warning("Grupa %s: OTS odmowil przy zdarzeniu misji: %s", group, exc)
@@ -311,7 +320,7 @@ class MissionBridge:
             record = state.records.get(name)
             if record is None:
                 return self._drop(group, "mission_unknown")
-            await self._send(rol_envelope(build_rol("delete", "mission", mission_metadata(
+            await self._send(group, rol_envelope(build_rol("delete", "mission", mission_metadata(
                 name=name, creator_uid=record.creator_uid)), group, self._env))
             state.records.pop(name, None)
             self._metrics.message(group, "out", MISSION_KIND)
@@ -346,7 +355,7 @@ class MissionBridge:
         return None
 
     async def _send_create(self, group: str, record: MissionRecord) -> None:
-        await self._send(rol_envelope(build_rol("create", "mission", mission_metadata(
+        await self._send(group, rol_envelope(build_rol("create", "mission", mission_metadata(
             name=record.name, creator_uid=record.creator_uid, description=record.description,
             tool=record.tool, guid=record.guid)), group, self._env))
         self._metrics.message(group, "out", MISSION_KIND)
@@ -380,7 +389,7 @@ class MissionBridge:
         date_ms = cot_millis(timestamp)
         if is_new and not record.owner:
             await self._send_create(group, record)
-        await self._send(rol_envelope(build_rol("update", "mission", mission_update(
+        await self._send(group, rol_envelope(build_rol("update", "mission", mission_update(
             mission_name=name, change_type=change_type, creator_uid=creator or record.creator_uid,
             uids=[uid], hashes=[], mission_creator_uid=record.creator_uid, mission_tool=record.tool,
             mission_description=record.description, date_ms=date_ms)), group, self._env))
@@ -441,7 +450,7 @@ class MissionBridge:
                 self._remember(state, record)
                 try:
                     await self._send_create(group, record)
-                except HubUnavailable:
+                except LinkUnavailable:
                     # bez huba lista wroci przy nastepnym odswiezeniu
                     state.records.pop(name, None)
                     return
@@ -455,15 +464,23 @@ class MissionBridge:
     def pending_verifications(self) -> int:
         return len(self._verify_tasks)
 
-    async def handle_rol(self, program: fig_pb2.ROL) -> str | None:
-        """Nigdy nie zglasza wyjatku (R7): kazdy ROL, ktorego nie da sie obsluzyc, idzie do dziennika i metryki."""
-        with drop_context("in", **event_details(program)):
-            return await self._handle_rol(program)
+    async def handle_rol(self, program: fig_pb2.ROL, *, group: str | None = None) -> str | None:
+        """Nigdy nie zglasza wyjatku (R7): kazdy ROL, ktorego nie da sie obsluzyc, idzie do dziennika i metryki.
 
-    async def _handle_rol(self, program: fig_pb2.ROL) -> str | None:
+        group - the group of the direct link the ROL arrived on (None = hub); its labels are then ignored.
+        """
+        with drop_context("in", **event_details(program)):
+            return await self._handle_rol(program, group)
+
+    async def _handle_rol(self, program: fig_pb2.ROL, bound: str | None = None) -> str | None:
         group = UNKNOWN_GROUP
         try:
-            groups = incoming_groups(program, set(self._metrics.known_groups), self.aliases)
+            known = set(self._metrics.known_groups)
+            if bound is not None:
+                groups = [bound] if bound in known else []
+            else:
+                # the hub never reaches a direct federation's group
+                groups = incoming_groups(program, known - set(self.direct_labels), self.aliases)
             if not groups:
                 return self._drop(UNKNOWN_GROUP, "group")
             group = groups[0]

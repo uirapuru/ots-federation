@@ -24,6 +24,7 @@ import grpc
 
 from ots_federation_daemon.proto import fig_pb2, fig_pb2_grpc
 from ots_federation_daemon.backoff import HUB_DELAYS, Backoff
+from ots_federation_daemon.links import LinkUnavailable
 from ots_federation_daemon.names import server_id, sidecar_common_name
 
 logger = logging.getLogger(__name__)
@@ -43,11 +44,13 @@ MAX_RECEIVE_BYTES = 1024 * 1024
 VERSION = fig_pb2.TakServerVersion(major=5, minor=7, patch=14, variant="ots-federation")
 
 
-class HubUnavailable(Exception):
+class HubUnavailable(LinkUnavailable):
     """Hub nie jest polaczony - wiadomosc trzeba oddac do kolejki."""
 
 
 class HubLink:
+    kind = "hub"
+
     def __init__(self, *, address: str, server_name: str, env: str, tls_dir: Path,
                  on_event: Callable[[fig_pb2.FederatedEvent], Awaitable[None]],
                  on_rol: Callable[[fig_pb2.ROL], Awaitable[None]] | None = None,

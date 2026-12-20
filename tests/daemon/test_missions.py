@@ -121,17 +121,19 @@ class Harness:
         self.hub_error = None
         self.marti = FakeMartiClient()
         self.admin = FakeAdmin(self.marti) if admin else None
-        self.bridge = MissionBridge("alfa", self.metrics, hub_send_rol=self._send,
+        self.sent_groups: list[str] = []
+        self.bridge = MissionBridge("alfa", self.metrics, link_send_rol=self._send,
                                     marti_factory=lambda group, identity: self.marti,
                                     admin=self.admin, clock=self.clock, verify_delay_s=0.0,
                                     wall_clock=lambda: 1_791_626_400.0 + self.clock.now)
         self.metrics.set_groups([GROUP])
         self.bridge.set_groups({GROUP: SimpleNamespace(cert="c", key="k", ca="ca")}, {GROUP: Scope(all=True)}, configured=configured)
 
-    async def _send(self, program):
+    async def _send(self, group, program):
         if self.hub_error is not None:
             raise self.hub_error
         self.sent.append(program)
+        self.sent_groups.append(group)
 
     def event(self, group, sender, xml):
         return asyncio.run(self.bridge.handle_mission_event(group, sender, parse_event(xml)))
@@ -376,9 +378,9 @@ def update(name, change_type, uids=(), hashes=()):
                           mission_description="od partnera", date_ms=1_760_090_400_000)
 
 
-def run_rol(h, program):
+def run_rol(h, program, *, group=None):
     async def scenario():
-        reason = await h.bridge.handle_rol(program)
+        reason = await h.bridge.handle_rol(program, group=group)
         while h.bridge.pending_verifications:
             await asyncio.sleep(0.01)
         return reason
@@ -710,11 +712,11 @@ def test_refresh_stops_sending_when_group_is_disabled_mid_pass():
     for name in ("op-a", "op-b", "op-c"):
         h.marti.missions[name] = {"name": name, "guid": name, "creatorUid": "ANDROID-1", "passwordProtected": False}
 
-    async def send_then_disable(program):
+    async def send_then_disable(group, program):
         h.sent.append(program)
         h.bridge.set_groups({}, {})
 
-    h.bridge._send = send_then_disable
+    h.bridge._link_send_rol = send_then_disable
     asyncio.run(h.bridge.refresh())
     assert len(h.sent) == 1
 
@@ -1005,3 +1007,33 @@ def test_mission_from_partner_group_name_without_alias_is_dropped():
     h = Harness()
     program = incoming("create", "mission", metadata("wspolna"), groups=("cwiczenia_krasnystaw",))
     assert run_rol(h, program) == "group"
+
+
+# --- stage 2: per-federation links ---
+
+def test_rol_bound_group():
+    h = Harness()
+    h.bridge.direct_labels = {GROUP: ("partner_out",)}
+    # labels of a direct partner are ignored: the bound group decides
+    assert run_rol(h, incoming("create", "mission", metadata("op-d"), groups=("whatever",)), group=GROUP) is None
+    assert "op-d" in h.marti.missions
+    assert run_rol(h, incoming("create", "mission", metadata("op-e")), group="FED-ZZZZ") == "group"
+    assert run_rol(h, incoming("create", "mission", metadata("op-f"), provenance="taklab-alfa"),
+                   group=GROUP) == "loop"
+
+
+def test_hub_rol_cannot_target_direct_group():
+    h = Harness()
+    h.bridge.direct_labels = {GROUP: ()}
+    assert run_rol(h, incoming("create", "mission", metadata("op-g"))) == "group"
+    assert "op-g" not in h.marti.missions
+
+
+def test_outgoing_rol_to_direct_group_carries_labels():
+    h = Harness()
+    h.bridge.direct_labels = {GROUP: ("partner_out",)}
+    h.marti.missions["op-1"] = {"name": "op-1", "guid": "guid-op-1", "creatorUid": "ANDROID-1",
+                                "description": "", "tool": "public", "passwordProtected": False}
+    assert h.event(GROUP, "OTS-NODE", mission_event("t-x-m-n", "op-1")) is None
+    assert h.sent_groups == [GROUP]
+    assert list(h.sent[0].federateGroups) == [GROUP, "partner_out"]

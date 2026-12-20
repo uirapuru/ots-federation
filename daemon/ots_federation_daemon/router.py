@@ -40,6 +40,14 @@ wtedy, gdy kazdy adresat jest znanym czlonkiem. Inaczej powod "membership".
 Jedna wiadomosc nigdy nie konczy petli (R7): ConversionError daje powod
 "convert", kazdy inny wyjatek powod "internal". Tylko HubUnavailable
 przechodzi wyzej, bo wiadomosc trzeba oddac do kolejki.
+
+Stage 2 (per-federation links): outgoing events go through link_send(group,
+event); LinkUnavailable (HubUnavailable is a subclass) propagates. Events to a
+direct federation carry federateGroups = [group, *partner_groups], because the
+partner accepts only its own OUT group label. An event received on a direct
+link is bound to that link's group (handle_incoming(group=...)): its
+federateGroups labels never choose the group, every other check stays. Events
+from the hub can never reach a direct federation's group.
 """
 
 import hashlib
@@ -58,7 +66,7 @@ from ots_federation_daemon.filters import (
     incoming_groups, foreign_destinations, incoming_membership_verdict, outgoing_verdict,
 )
 from ots_federation_daemon.diagnostics import drop_context, event_details, note, root_details
-from ots_federation_daemon.hub_link import HubUnavailable
+from ots_federation_daemon.links import LinkUnavailable
 from ots_federation_daemon.metrics import UNKNOWN_GROUP, Metrics
 from ots_federation_daemon.missions import MissionBridge
 from ots_federation_daemon.federations import Scope
@@ -142,7 +150,7 @@ class LocalIdentities:
 
 class Router:
     def __init__(self, env: str, metrics: Metrics, *,
-                 hub_send: Callable[[fig_pb2.FederatedEvent], Awaitable[None]],
+                 link_send: Callable[[str, fig_pb2.FederatedEvent], Awaitable[None]],
                  socket_submit: Callable[[str, bytes], None],
                  bind_dms: Callable[[str, list[str]], Awaitable[None]],
                  unbind_dms: Callable[[str, list[str]], Awaitable[None]],
@@ -150,7 +158,7 @@ class Router:
         self._env = env
         self._wall_clock = wall_clock
         self._metrics = metrics
-        self._hub_send = hub_send
+        self._link_send = link_send
         self._socket_submit = socket_submit
         self._bind_dms = bind_dms
         self._unbind_dms = unbind_dms
@@ -168,6 +176,19 @@ class Router:
         self._dedup: dict[str, dict[bytes, float]] = {}
         # nadawcy widziani w grupach z zakresu federacji; tylko ich wiadomosci prywatne wychodza
         self._in_scope: dict[str, MemberDirectory] = {}
+        # direct federation group -> partner group labels added to outgoing events
+        self._direct_labels: dict[str, tuple[str, ...]] = {}
+
+    def set_direct_labels(self, labels: Mapping[str, tuple[str, ...]]) -> None:
+        """Every direct federation group (also with no labels) -> partner group labels."""
+        self._direct_labels = {group: tuple(names) for group, names in labels.items()}
+
+    async def _send(self, group: str, event: fig_pb2.FederatedEvent) -> None:
+        labels = self._direct_labels.get(group)
+        if labels is not None:
+            event.ClearField("federateGroups")
+            event.federateGroups.extend([group, *labels])
+        await self._link_send(group, event)
 
     def set_scopes(self, scopes: Mapping[str, Scope]) -> None:
         """Zakres wysylki kazdej federacji (grupy FED-XXXX); decyduje o tranzycie miedzy federacjami."""
@@ -258,7 +279,7 @@ class Router:
         try:
             return await self._outgoing(group, directory, body, from_dms=from_dms,
                                         source_group=source_group)
-        except HubUnavailable:
+        except LinkUnavailable:
             raise
         except ConversionError as exc:
             logger.warning("Nie moge zamienic wiadomosci z kolejki grupy %s: %s", group, exc)
@@ -311,7 +332,7 @@ class Router:
         if self._is_duplicate(group, body):
             return self._drop(group, "duplicate")
         event = cot_to_event(root, group=group, env=self._env)
-        await self._hub_send(event)
+        await self._send(group, event)
         self._remember_sent(group, body)
         if root.get("uid") != sender:
             await self._remember_local_object(root)
@@ -343,7 +364,7 @@ class Router:
                 # most sam liczy swoje odrzucenia
                 return await bridge.handle_mission_event(group, sender, root)
             return await self._outgoing_mission_object(group, directory, bridge, sender, root)
-        except HubUnavailable:
+        except LinkUnavailable:
             raise
         except Exception:
             logger.exception("Nieoczekiwany blad przy wiadomosci misji grupy %s", group)
@@ -358,7 +379,7 @@ class Router:
             return self._drop(group, "loop")
         await self._remember_local(sender, root)
         event = cot_to_event(root, group=group, env=self._env, mission_names=names)
-        await self._hub_send(event)
+        await self._send(group, event)
         if root.get("uid") != sender:
             await self._remember_local_object(root)
         self._metrics.message(group, "out", "mission")
@@ -419,14 +440,20 @@ class Router:
                     list(event.federateGroups)[:5], hops,
                     [p.federationServerId for p in event.federateProvenance][:5])
 
-    async def handle_incoming(self, event: fig_pb2.FederatedEvent) -> None:
+    async def handle_incoming(self, event: fig_pb2.FederatedEvent, *, group: str | None = None) -> None:
+        """group - the group of the direct link the event arrived on (None = hub)."""
         with drop_context("in", **event_details(event)):
-            await self._handle_incoming(event)
+            await self._handle_incoming(event, group)
 
-    async def _handle_incoming(self, event: fig_pb2.FederatedEvent) -> None:
+    async def _handle_incoming(self, event: fig_pb2.FederatedEvent, bound: str | None = None) -> None:
         label = UNKNOWN_GROUP
         try:
-            groups = incoming_groups(event, self.active_groups, self._aliases)
+            if bound is not None:
+                # a direct link serves exactly one group; event labels do not choose it
+                groups = [bound] if bound in self._directories else []
+            else:
+                hub_groups = self.active_groups - set(self._direct_labels)
+                groups = incoming_groups(event, hub_groups, self._aliases)
             if not groups:
                 self._log_incoming_drop("group", event)
                 self._drop(UNKNOWN_GROUP, "group")
