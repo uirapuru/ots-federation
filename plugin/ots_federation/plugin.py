@@ -128,7 +128,8 @@ class FederationPlugin(Plugin):
         except Exception as error:  # noqa: BLE001
             logger.error("Federation daemon not started: %s: %s", type(error).__name__, error)
             return
-        env = daemon_environment(self._app.config, os.environ, self._root, state.server_name, state.hub, admin)
+        env = daemon_environment(self._app.config, os.environ, self._root, state.server_name, state.hub, admin,
+                                 state.server_role.port if state.server_role.enabled else 0)
         self._supervisor = Supervisor(self._root, self._config, env)
         self._supervisor.start()
         if not self._atexit:

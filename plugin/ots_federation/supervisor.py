@@ -69,7 +69,7 @@ class DaemonConfig:
 
 
 def daemon_environment(app_config: Mapping, plugin_env: Mapping[str, str], root: Path, server_name: str,
-                       hub, admin: tuple[str, str]) -> dict[str, str]:
+                       hub, admin: tuple[str, str], server_port: int = 0) -> dict[str, str]:
     """Environment variables for the daemon process. Missing OTS settings are left out so that
     the daemon reports them (and idles) instead of getting made-up values."""
     root = Path(root)
@@ -83,6 +83,9 @@ def daemon_environment(app_config: Mapping, plugin_env: Mapping[str, str], root:
         "FED_OTS_COT_SSL_HOST": plugin_env.get("OTS_FEDERATION_COT_HOST") or LOOPBACK,
         "FED_OTS_MARTI_HOST": plugin_env.get("OTS_FEDERATION_MARTI_HOST") or LOOPBACK,
         "FED_OTS_API_HOST": plugin_env.get("OTS_FEDERATION_API_HOST") or LOOPBACK,
+        # 0 = server role off. The daemon needs no hub to run: direct links stand on their own.
+        "FED_SERVER_PORT": str(server_port),
+        "FED_SERVER_BIND": plugin_env.get("OTS_FEDERATION_SERVER_BIND") or "0.0.0.0",
     }
     if hub is not None:
         env["FED_HUB_ADDRESS"] = hub.address

@@ -32,6 +32,10 @@ class Federation:
     tech_user: str = ""
     created_by: str = ""
     created_at: str = ""
+    link: str = "hub"  # "hub" | "direct"
+    direction: str = ""  # direct only: "outbound" | "inbound"
+    partner_address: str = ""  # direct outbound: "host:port", IPv6 as "[addr]:port"
+    partner_server_name: str = ""  # direct outbound, optional
 
 
 @dataclass
@@ -42,10 +46,17 @@ class HubSettings:
 
 
 @dataclass
+class ServerRole:
+    enabled: bool = False
+    port: int = 9001
+
+
+@dataclass
 class State:
     server_name: str = ""
     hub: HubSettings | None = None
     federations: list[Federation] = field(default_factory=list)
+    server_role: ServerRole = field(default_factory=ServerRole)
 
 
 def private_dir(path: Path) -> None:
@@ -81,7 +92,9 @@ def _federation_from(raw: dict) -> Federation:
                     tuple(scope.get("missions", ()))),
         incoming_group=raw.get("incoming_group", ""),
         partner_groups=tuple(raw.get("partner_groups", ())),
-        tech_user=raw.get("tech_user", ""), created_by=raw.get("created_by", ""),
+        tech_user=raw.get("tech_user", ""), link=raw.get("link", "hub"),
+        direction=raw.get("direction", ""), partner_address=raw.get("partner_address", ""),
+        partner_server_name=raw.get("partner_server_name", ""), created_by=raw.get("created_by", ""),
         created_at=raw.get("created_at", ""))
 
 
@@ -102,7 +115,9 @@ class StateStore:
             if not isinstance(raw, dict) or raw.get("version") != STATE_VERSION:
                 raise ValueError("unsupported state version")
             hub = raw.get("hub")
+            role = raw.get("server_role") or {}
             return State(
+                server_role=ServerRole(bool(role.get("enabled", False)), int(role.get("port", 9001))),
                 server_name=raw.get("server_name", ""),
                 hub=HubSettings(hub["address"], hub["server_name"], hub["ca_pem"]) if hub else None,
                 federations=[_federation_from(f) for f in raw.get("federations", [])])
@@ -112,6 +127,7 @@ class StateStore:
     def save(self, state: State) -> None:
         data = {"version": STATE_VERSION, "server_name": state.server_name,
                 "hub": asdict(state.hub) if state.hub else None,
+                "server_role": asdict(state.server_role),
                 "federations": [asdict(f) for f in state.federations]}
         private_dir(self.root)
         atomic_write(self.path, json.dumps(data, indent=2).encode("utf-8"))

@@ -66,6 +66,7 @@ def test_daemon_environment_mapping(tmp_path):
         "FED_USERS_DIR": str(tmp_path / "daemon" / "users"),
         "FED_OTS_ADMIN_USERNAME": "admin", "FED_OTS_ADMIN_PASSWORD": "admin-secret",
         "FED_OTS_COT_SSL_HOST": "eud", "FED_OTS_MARTI_HOST": "127.0.0.1", "FED_OTS_API_HOST": "web",
+        "FED_SERVER_PORT": "0", "FED_SERVER_BIND": "0.0.0.0",
     }
 
 
@@ -303,3 +304,31 @@ def test_loop_survives_unexpected_error(tmp_path):
         assert len(calls) == 2 and sup.status()["running"] is True
     finally:
         sup.stop()
+
+
+def test_supervisor_passes_server_port_when_enabled(tmp_path):
+    env = daemon_environment(APP_CONFIG, {"OTS_FEDERATION_SERVER_BIND": "10.0.0.5"}, tmp_path, "alfa", HUB,
+                             ("a", "b"), 9100)
+    assert env["FED_SERVER_PORT"] == "9100" and env["FED_SERVER_BIND"] == "10.0.0.5"
+    off = daemon_environment(APP_CONFIG, {}, tmp_path, "alfa", HUB, ("a", "b"))
+    assert off["FED_SERVER_PORT"] == "0" and off["FED_SERVER_BIND"] == "0.0.0.0"
+    popen = Popen()
+    supervisor = Supervisor(tmp_path, config(tmp_path), env, popen=popen)
+    supervisor.start()
+    try:
+        assert popen.calls[0][1]["env"]["FED_SERVER_PORT"] == "9100"
+    finally:
+        supervisor.stop()
+
+
+def test_supervisor_starts_daemon_without_hub_when_direct_exists(tmp_path):
+    env = daemon_environment(APP_CONFIG, {}, tmp_path, "alfa", None, ("a", "b"), 9001)
+    popen = Popen()
+    supervisor = Supervisor(tmp_path, config(tmp_path), env, popen=popen)
+    supervisor.start()
+    try:
+        assert len(popen.calls) == 1
+        child_env = popen.calls[0][1]["env"]
+        assert "FED_HUB_ADDRESS" not in child_env and child_env["FED_SERVER_PORT"] == "9001"
+    finally:
+        supervisor.stop()

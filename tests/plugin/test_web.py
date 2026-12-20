@@ -12,8 +12,8 @@ from cryptography.x509.oid import NameOID
 from flask import Flask, abort, request
 
 from ots_federation.pki import ensure_federation_ca
-from ots_federation.state import StateStore
-from ots_federation.web import BASE, create_blueprint
+from ots_federation.state import Federation, HubSettings, ServerRole, State, StateStore
+from ots_federation.web import BASE, FederationService, create_blueprint
 
 
 
@@ -457,3 +457,40 @@ def test_hub_needs_server_name_first(env_no_name, partner_ca):
     assert response.status_code == 422 and response.get_json()["error"] == "server_name_required"
     assert client.send("PUT", "/server", {"name": "ots-a.example"}).status_code == 200
     assert client.send("PUT", "/hub", hub).status_code == 200
+
+
+def _service(tmp_path, state):
+    root = tmp_path / "federation"
+    ensure_federation_ca(root, has_federations=False)
+    StateStore(root).save(state)
+    return root, FederationService(root, FakeAdapter(), default_server_name=lambda: "ots.example")
+
+
+def _cn_of(path):
+    return load_pem_x509_certificate(path.read_bytes()).subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+
+
+def test_client_identity_without_hub_for_outbound_direct(tmp_path, partner_ca):
+    fed = Federation("fed-ab12", "FED-AB12", "p", partner_ca, link="direct", direction="outbound",
+                     partner_address="h.example:9001", tech_user="fed_FED_AB12", incoming_group="in")
+    root, service = _service(tmp_path, State("ots.example", None, [fed]))
+    service.sync()
+    tls = root / "daemon" / "tls"
+    assert (tls / "tls.crt").exists() and not (tls / "server.crt").exists()
+    assert (root / "daemon" / "partners" / "FED-AB12.pem").read_text() == partner_ca
+
+
+def test_identity_renewed_on_server_name_change(tmp_path):
+    state = State("ots.example", HubSettings("hub:1", "hub", "HUBCA"), [], ServerRole(True, 9001))
+    root, service = _service(tmp_path, state)
+    service.sync()
+    tls = root / "daemon" / "tls"
+    first = {n: (tls / n).read_bytes() for n in ("tls.crt", "server.crt")}
+    service.sync()
+    assert {n: (tls / n).read_bytes() for n in first} == first  # unchanged: reused
+    state.server_name = "alpha.example"
+    StateStore(root).save(state)
+    service.sync()
+    for name in first:
+        assert (tls / name).read_bytes() != first[name]
+        assert _cn_of(tls / name) == "alpha.example"

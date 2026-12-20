@@ -31,7 +31,7 @@ from markupsafe import Markup
 
 from .daemon_files import write_daemon_files
 from .i18n import MESSAGES, pick_language, text
-from .pki import CaMissing, ensure_federation_ca, fingerprint, issue_hub_identity
+from .pki import CaMissing, ensure_federation_ca, fingerprint, issue_hub_identity, issue_server_identity
 from .state import Federation, HubSettings, Scope, State, StateError, StateStore
 
 logger = logging.getLogger(__name__)
@@ -298,12 +298,13 @@ class FederationService:
         """Rewrite daemon files from the saved state (plugin start, restored backup)."""
         self.change(lambda state: None)
 
-    def _hub_identity(self, state: State, ca: tuple[bytes, bytes]) -> tuple[bytes, bytes] | None:
-        if state.hub is None or not state.server_name:
+    def _identity(self, state: State, ca: tuple[bytes, bytes], needed: bool, name: str, issue):
+        """Reuse tls/<name>.crt+key while it matches CA, server_name and has time left; else issue."""
+        if not needed or not state.server_name:
             return None
         tls = self.root / "daemon" / "tls"
         try:
-            chain, key = (tls / "tls.crt").read_bytes(), (tls / "tls.key").read_bytes()
+            chain, key = (tls / f"{name}.crt").read_bytes(), (tls / f"{name}.key").read_bytes()
             cert = x509.load_pem_x509_certificate(chain)
             expires = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(
                 tzinfo=datetime.timezone.utc)  # cryptography < 42
@@ -312,14 +313,18 @@ class FederationService:
                 return chain, key
         except (OSError, ValueError):
             pass
-        return issue_hub_identity(ca[0], ca[1], state.server_name)
+        return issue(ca[0], ca[1], state.server_name)
 
     def _apply(self, state: State, ca: tuple[bytes, bytes]) -> None:
         identities = {f.group: self.adapter.ensure_tech_user(f.tech_user, f.incoming_group)
                       for f in state.federations}
-        write_daemon_files(self.root, state, tech_identities=identities,
-                           ots_ca_pem=self.adapter.ots_ca_pem(),
-                           hub_identity=self._hub_identity(state, ca))
+        client_needed = state.hub is not None or any(
+            f.link == "direct" and f.direction == "outbound" for f in state.federations)
+        write_daemon_files(
+            self.root, state, tech_identities=identities, ots_ca_pem=self.adapter.ots_ca_pem(),
+            hub_identity=self._identity(state, ca, client_needed, "tls", issue_hub_identity),
+            server_identity=self._identity(state, ca, state.server_role.enabled, "server",
+                                           issue_server_identity))
 
     # -- operations ----------------------------------------------------------------------
 

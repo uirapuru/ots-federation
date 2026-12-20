@@ -1,6 +1,7 @@
 """Federation CA and the client identity presented to hubs."""
 
 import datetime
+import ipaddress
 from pathlib import Path
 
 from cryptography import x509
@@ -72,6 +73,30 @@ def issue_hub_identity(ca_pem: bytes, ca_key: bytes, server_name: str) -> tuple[
             .sign(signer, hashes.SHA256()))
     chain = cert.public_bytes(serialization.Encoding.PEM) + ca_pem
     return chain, _key_pem(key)
+
+
+def issue_server_identity(ca_pem: bytes, ca_key: bytes, server_name: str) -> tuple[bytes, bytes]:
+    """Server certificate for the server role: CN and SAN (DNS or IP) = server_name, serverAuth +
+    clientAuth; the returned chain is certificate + CA. Peers check the SAN, not the CN."""
+    ca = x509.load_pem_x509_certificate(ca_pem)
+    signer = serialization.load_pem_private_key(ca_key, None)
+    try:
+        san: x509.GeneralName = x509.IPAddress(ipaddress.ip_address(server_name))
+    except ValueError:
+        san = x509.DNSName(server_name)
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, server_name)]))
+            .issuer_name(ca.subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(_now() - datetime.timedelta(minutes=5))
+            .not_valid_after(_now() + datetime.timedelta(days=HUB_IDENTITY_DAYS))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName([san]), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH,
+                                                  ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .sign(signer, hashes.SHA256()))
+    return cert.public_bytes(serialization.Encoding.PEM) + ca_pem, _key_pem(key)
 
 
 def fingerprint(pem: bytes) -> str:
