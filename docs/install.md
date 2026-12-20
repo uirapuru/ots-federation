@@ -71,7 +71,9 @@ poza sieć Compose: diagnostyka nie ma logowania.
 W trybie `subprocess` zmienne `FED_*` ustawia wtyczka. W trybie `external` fragment Compose ustawia
 je sam, a Ty podajesz w `.env`:
 
-- `OTS_FEDERATION_ENV_NAME`, `OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME`: nazwa serwera i adres huba federacji.
+- `OTS_FEDERATION_ENV_NAME`: nazwa serwera, ta sama co na ekranie wtyczki,
+- `OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME`: adres huba i jego nazwa TLS. Potrzebne tylko
+  wtedy, gdy federujesz przez hub. Przy samych połączeniach bezpośrednich zostaw je puste.
   Wpisz te same wartości co na ekranie wtyczki: demon w trybie `external` nie czyta ich z wtyczki,
 - `OTS_RABBITMQ_USERNAME`, `OTS_RABBITMQ_PASSWORD` (oraz `OTS_RABBITMQ_SERVER_ADDRESS`, domyślnie `rabbitmq`): dostęp do RabbitMQ,
 - `OTS_FEDERATION_COT_HOST`: ta sama nazwa usługi CoT SSL co dla wtyczki,

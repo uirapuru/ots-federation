@@ -107,3 +107,13 @@ def test_compose_publishes_server_port_on_daemon_container():
     assert "OTS_FEDERATION_SERVER_BIND" in env["FED_SERVER_BIND"]
     # Diagnostics and metrics stay inside the Compose network.
     assert not any("9109" in p or "9110" in p for p in daemon["ports"])
+
+
+def test_compose_external_daemon_runs_without_hub():
+    """External mode with direct links only: the hub variables are optional (empty = no hub)."""
+    import yaml
+
+    compose = yaml.safe_load((ROOT / "deploy/compose/compose.federation.yaml").read_text())
+    env = compose["services"]["federation-daemon"]["environment"]
+    assert env["FED_HUB_ADDRESS"] == "${OTS_FEDERATION_HUB_ADDRESS:-}"
+    assert env["FED_HUB_SERVER_NAME"] == "${OTS_FEDERATION_HUB_SERVER_NAME:-}"

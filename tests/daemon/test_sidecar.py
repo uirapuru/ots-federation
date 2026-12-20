@@ -1769,3 +1769,13 @@ def test_one_broken_outbound_group_does_not_stop_others(tmp_path, caplog):
         await sidecar.close()
 
     asyncio.run(scenario())
+
+
+def test_empty_hub_variables_from_compose_mean_no_hub(tmp_path):
+    # Compose passes unset ${VAR:-} as empty strings.
+    settings_ = Settings.from_env({**ENV, "FED_HUB_ADDRESS": "", "FED_HUB_SERVER_NAME": ""})
+    assert (settings_.hub_address, settings_.hub_server_name) == ("", "")
+    sidecar = Sidecar(settings(tmp_path, hub_address=settings_.hub_address,
+                               hub_server_name=settings_.hub_server_name), Metrics(),
+                      hub_factory=FakeHub, socket_factory=FakeSocket)
+    assert sidecar.hub is None
