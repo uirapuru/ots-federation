@@ -134,8 +134,9 @@ class ConfigWatcher:
         except OSError as exc:
             logger.warning("Direct federation %s has no readable partner CA (%s): skipped", group, exc)
             return None
-        if not data.strip():
-            logger.warning("Direct federation %s: partner CA %s is empty: skipped", group, path)
+        if b"-----BEGIN CERTIFICATE-----" not in data:
+            logger.warning("Direct federation %s: partner CA %s has no certificate: skipped",
+                           group, path)
             return None
         return data
 

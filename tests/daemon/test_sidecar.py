@@ -8,7 +8,7 @@ from aio_pika import ExchangeType
 
 from ots_federation_daemon.proto import fig_pb2
 from ots_federation_daemon import main as sidecar_main
-from ots_federation_daemon.config import GroupIdentity, Snapshot
+from ots_federation_daemon.config import DirectPeer, GroupIdentity, Snapshot
 from ots_federation_daemon.federations import FederationEntry, Scope
 from ots_federation_daemon.hub_link import HubUnavailable
 from ots_federation_daemon.metrics import Metrics
@@ -178,6 +178,21 @@ def test_apply_starts_socket_and_configures_hub(tmp_path):
         assert sidecar.hub.configured[-1] == (["FED-AAAA"], False)
         assert value(sidecar, "fed_sidecar_group_ready", group="FED-AAAA") == 1
         assert value(sidecar, "fed_sidecar_group_ready", group="FED-BBBB") == 0
+
+    asyncio.run(scenario())
+
+
+def test_direct_group_is_not_announced_to_hub(tmp_path):
+    async def scenario():
+        sidecar, _, _ = make(tmp_path)
+        entries = (FederationEntry("FED-AAAA", "a", "nts", Scope(groups=("x",)), partner_groups=("alias_a",)),
+                   FederationEntry("FED-BBBB", "b", "nts", Scope(groups=("x",)), partner_groups=("alias_b",),
+                                   link="direct", direction="inbound"))
+        identities = {g: GroupIdentity(tmp_path / f"{g}.pem", tmp_path / f"{g}.key", tmp_path / "ca.pem")
+                      for g in ("FED-AAAA", "FED-BBBB")}
+        direct = {"FED-BBBB": DirectPeer(entries[1], b"pem")}
+        await sidecar.apply(Snapshot(entries, identities, "t1", direct))
+        assert sidecar.hub.configured[-1] == (["FED-AAAA", "alias_a"], False)
 
     asyncio.run(scenario())
 

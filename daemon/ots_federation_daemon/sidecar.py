@@ -303,9 +303,10 @@ class Sidecar:
         await self._apply_scopes()
         tls_changed = self._tls_digest is not None and snapshot.tls_digest != self._tls_digest
         self._tls_digest = snapshot.tls_digest
+        # Only hub federations are announced (direct groups never reach the hub).
         # Hub dostaje tez nazwy grup partnera: do nas wysyla zdarzenia z tymi nazwami.
         if self.hub is not None:
-            self.hub.configure([*wanted, *snapshot.aliases], reconnect=tls_changed)
+            self.hub.configure([*snapshot.hub_groups, *snapshot.aliases], reconnect=tls_changed)
         self._state_dirty.set()
 
     async def open_rabbit(self):

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from ots_federation_daemon.config import ConfigWatcher
 
 
@@ -118,6 +120,9 @@ def test_snapshot_aliases_only_for_active_groups(tmp_path):
     assert snapshot.aliases == {"cwiczenia_krasnystaw": "FED-AAAA"}
 
 
+PEM = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n'
+
+
 def feds2(*items):
     return json.dumps({"version": 2, "federations": [{"partner": "nts", **i} for i in items]})
 
@@ -132,10 +137,10 @@ def test_snapshot_direct_reads_partner_ca(tmp_path):
         {"group": "FED-BBBB", "federation": "b", "partner_groups": ["hubside"]}))
     identity(tmp_path, "FED-AAAA")
     identity(tmp_path, "FED-BBBB")
-    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "PARTNER CA")
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", PEM + "A")
     snapshot = watcher(tmp_path).poll()
     peer = snapshot.direct["FED-AAAA"]
-    assert (peer.entry.group, peer.ca_pem) == ("FED-AAAA", b"PARTNER CA")
+    assert (peer.entry.group, peer.ca_pem) == ("FED-AAAA", (PEM + "A").encode())
     assert snapshot.hub_groups == ["FED-BBBB"]
     assert snapshot.active == ["FED-AAAA", "FED-BBBB"]
     # direct partner groups are outgoing labels: never announced to the hub
@@ -152,10 +157,11 @@ def test_direct_without_partner_ca_is_missing_identity(tmp_path, caplog):
     assert "FED-AAAA" in caplog.text
 
 
-def test_direct_with_empty_partner_pem_is_missing_identity(tmp_path):
+@pytest.mark.parametrize("content", ["  \n", "not a pem"])
+def test_direct_with_non_pem_partner_file_is_missing_identity(tmp_path, content):
     write(tmp_path / "config" / "federations.json", feds2(direct("FED-AAAA")))
     identity(tmp_path, "FED-AAAA")
-    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "  \n")
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", content)
     snapshot = watcher(tmp_path).poll()
     assert snapshot.direct == {} and snapshot.missing_identity == ["FED-AAAA"]
 
@@ -163,10 +169,10 @@ def test_direct_with_empty_partner_pem_is_missing_identity(tmp_path):
 def test_partner_ca_change_changes_digest(tmp_path):
     write(tmp_path / "config" / "federations.json", feds2(direct("FED-AAAA")))
     identity(tmp_path, "FED-AAAA")
-    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "CA ONE")
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", PEM + "1")
     w = watcher(tmp_path)
     assert w.poll() is not None
     assert w.poll() is None
-    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", "CA TWO")
+    write(tmp_path / "config" / "partners" / "FED-AAAA.pem", PEM + "2")
     snapshot = w.poll()
-    assert snapshot is not None and snapshot.direct["FED-AAAA"].ca_pem == b"CA TWO"
+    assert snapshot is not None and snapshot.direct["FED-AAAA"].ca_pem == (PEM + "2").encode()
