@@ -5,9 +5,10 @@ Federacja dla OpenTAKServer (OTS) 1.8.3: wtyczka OTS z ekranem dla administrator
 
 Instalacja: [docs/install.md](docs/install.md). Znane ograniczenia: [docs/known-limitations.md](docs/known-limitations.md).
 
-## Stan: etap 1
+## Stan: etap 2
 
 Etap 1 łączy serwery OTS przez istniejący hub federacji TAK (protokół Federation v2).
+Etap 2 dodaje połączenia bezpośrednie bez huba.
 
 Co działa. Próba całości na dwóch czystych OTS 1.8.3 i hubie TAK Server 5.7 sprawdza pozycje,
 znaczniki, czat, wiadomości prywatne, zmiany zakresu i restart huba. Resztę sprawdzają testy jednostkowe.
@@ -21,9 +22,19 @@ znaczniki, czat, wiadomości prywatne, zmiany zakresu i restart huba. Resztę sp
 - Diagnostyka (połączenie z hubem, liczniki, odrzucone wiadomości, próba połączenia), eksport CA i kopia zapasowa.
 - Demon działa w kontenerze OTS (domyślnie) albo w osobnym kontenerze.
 
+Etap 2, połączenia bezpośrednie bez huba:
+
+- Wychodzące: demon łączy się z adresem partnera (TAK Server 5.8 albo OTS). Administrator wkleja CA
+  partnera (jeden certyfikat albo pakiet z pośrednimi). Zaufanie jest przypięte do tego pakietu.
+- Przychodzące (rola serwera): wtyczka wystawia certyfikat serwera, demon słucha na porcie, który
+  publikujesz (domyślnie 9001), a partner z certyfikatem z wklejonego CA łączy się do nas.
+- Sekcja „Dane dla partnera” podaje partnerowi nazwę naszego serwera, adres, port, CA i odcisk.
+- Etykiety grup partnera (`partner_groups`) sprawiają, że OTS 1.8.3 bez wtyczki przyjmuje nasze zdarzenia.
+- Zakres, filtry i reguły routingu są te same co przy hubie. Łącza bezpośrednie i hub działają równolegle.
+- Instrukcje dla administratora partnera (REST TAK Servera 5.8, OTS 1.8.3) są w [docs/install.md](docs/install.md).
+
 Czego jeszcze nie ma:
 
-- Roli serwera i połączeń bezpośrednich OTS z OTS albo z TAK Serverem bez huba (etap 2).
 - Zaproszeń (etap 3). Do tego czasu drugi serwer wpisuje ręcznie grupę `FED-XXXX` partnera.
 - Przekaźników (etap 4).
 - Plików i zdjęć (etap 5).
@@ -31,13 +42,16 @@ Czego jeszcze nie ma:
 
 ## Co jest potrzebne
 
-- Hub federacji TAK (v2), z którym łączą się oba serwery. Etap 1 nie ma własnego huba.
+- Dla ścieżki przez hub: hub federacji TAK (v2), z którym łączą się oba serwery. Wtyczka nie ma własnego huba.
+- Dla ścieżki bezpośredniej: adres i CA partnera, a przy połączeniach przychodzących otwarty port (zob. instalacja).
 - Osoba z dostępem do huba, która zarejestruje w nim nasze CA federacji. CA pobierzesz na ekranie
   wtyczki („Serwer i hub”, „Pobierz nasze CA”) albo z `GET /api/plugins/ots-federation/export-ca`.
 - CA huba, jego adres i nazwa TLS. Wpisz je na ekranie wtyczki po ustawieniu nazwy naszego serwera.
 
 Zaufanie: wtyczka zapisuje wklejone CA partnera (`partner_ca_pem`) i pokazuje jego odcisk.
-W etapie 1 to hub decyduje, które serwery mogą ze sobą rozmawiać. Demon sam nie sprawdza CA partnera.
+Przy hubie to hub decyduje, które serwery mogą ze sobą rozmawiać, a demon nie sprawdza CA partnera.
+Przy połączeniu bezpośrednim demon przyjmuje tylko partnera, którego certyfikat pochodzi z wklejonego
+pakietu CA. Nazwa hosta w certyfikacie partnera nie jest podstawą zaufania.
 
 Nie włączaj jednocześnie wbudowanej federacji OTS na tym samym serwerze. Działanie obu naraz nie
 jest sprawdzone, a te same dane mogą pójść dwa razy.

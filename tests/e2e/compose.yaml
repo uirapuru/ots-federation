@@ -2,7 +2,7 @@
 # run.sh uruchamia go dwa razy: COMPOSE_PROJECT_NAME=ofe2e-a|ofe2e-b, PORT_BASE=380|480,
 # E2E_DATA=<katalog danych strony>. Kontenery ots są też w sieci klastra k3d z hubem (E2E_K3D_NETWORK).
 x-ots: &ots
-  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.1.0}"
+  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.2.0}"
   env_file: ots.env
   volumes:
     - "${E2E_DATA:?}:/app/ots:rw"

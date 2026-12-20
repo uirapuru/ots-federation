@@ -5,9 +5,10 @@ daemon, `ots_federation_daemon`, that talks to a TAK Federation Hub. Polish vers
 
 Installation: [docs/install.md](docs/install.md). Known limitations: [docs/known-limitations.md](docs/known-limitations.md).
 
-## State: stage 1
+## State: stage 2
 
 Stage 1 connects OTS servers through an existing TAK Federation Hub (Federation v2 protocol).
+Stage 2 adds direct connections without a hub.
 
 What works. The end-to-end run on two clean OTS 1.8.3 and a TAK Server 5.7 hub checks positions,
 markers, chat, direct messages, scope changes and a hub restart; unit tests cover the rest.
@@ -21,9 +22,19 @@ markers, chat, direct messages, scope changes and a hub restart; unit tests cove
 - Diagnostics (hub connection, counters, dropped messages, connection test), CA export and backup.
 - The daemon runs inside the OTS container (default) or as a separate container.
 
+Stage 2, direct connections without a hub:
+
+- Outgoing: the daemon connects to a partner's address (a TAK Server 5.8 or an OTS). The administrator
+  pastes the partner CA (one certificate or a bundle with intermediates); trust is pinned to that bundle.
+- Incoming (server role): the plugin issues a server certificate, the daemon listens on a port you
+  publish (default 9001), and a partner whose certificate chains to its pasted CA connects in.
+- The "Details for the partner" section gives the partner our server name, address, port, CA and fingerprint.
+- Partner group labels (`partner_groups`) let OTS 1.8.3 without the plugin accept our events.
+- Same scope, filters and routing rules as for the hub; direct links and the hub work side by side.
+- Instructions for the partner's administrator (TAK Server 5.8 REST, OTS 1.8.3) are in [docs/install.md](docs/install.md).
+
 Not yet:
 
-- Server role and direct OTS-to-OTS or OTS-to-TAK-Server connections without a hub (stage 2).
 - Invitations (stage 3). Until then the second server enters the partner's `FED-XXXX` group by hand.
 - Relay servers (stage 4).
 - Files and photos (stage 5).
@@ -31,14 +42,16 @@ Not yet:
 
 ## What you need
 
-- A TAK Federation Hub (v2) that both servers connect to. Stage 1 has no hub of its own.
+- For the hub path: a TAK Federation Hub (v2) that both servers connect to. The plugin has no hub of its own.
+- For a direct path: the partner's address and CA, and for incoming links an open port (see install guide).
 - Someone with access to the hub who registers our federation CA. Download the CA on the plugin
   screen ("Server and hub", "Download our CA") or from `GET /api/plugins/ots-federation/export-ca`.
 - The hub CA, address and TLS name, entered on the plugin screen after our server name.
 
 Trust: the plugin stores the partner CA you paste (`partner_ca_pem`) and shows its fingerprint.
-In stage 1 the hub decides which servers may talk to each other. The daemon does not check the
-partner CA itself.
+On a hub link, the hub decides which servers may talk to each other and the daemon does not check
+the hub CA against a partner. On a direct link the daemon accepts only a partner whose certificate
+chains to the pasted CA bundle; the host name in the partner certificate is not a basis of trust.
 
 Do not enable the built-in OTS federation on the same server at the same time. Running both is not
 tested, and the same data could be sent twice.

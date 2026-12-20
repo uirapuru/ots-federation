@@ -18,7 +18,7 @@ from .ots_adapter import OtsAdapter
 from .supervisor import DaemonConfig, Supervisor, daemon_environment
 from .web import BASE, DISTRO, DaemonClient, create_blueprint
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 BLUEPRINT_NAME = "ots_federation"
 ROOT_NAME = "federation"
 

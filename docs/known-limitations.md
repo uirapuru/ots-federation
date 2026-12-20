@@ -84,3 +84,37 @@ zerwałaby zgodność z serwerami i misjami, które już ich używają:
 
 Część logów i komentarzy w kodzie demona jest po polsku. Kod wtyczki i nowe komunikaty są
 po angielsku. Tłumaczenie reszty to osobna praca.
+
+## Połączenia bezpośrednie (etap 2)
+
+Wartości poniżej pochodzą z pomiarów na TAK Server 5.8 i OpenTAK Server 1.8.3.
+
+### OTS 1.8.3 nie wraca po dłuższej przerwie naszego serwera
+
+Gdy nasz serwer federacji był wyłączony około 45 s, proces `fed_daemon` w OTS 1.8.3 kończy się.
+API OTS dalej pokazuje `connected: True`. Połączenie nie wraca, dopóki administrator partnera
+nie zrestartuje OTS albo nie przełączy (wyłączy i włączy) połączenia federacji. Przy krótkim
+restarcie (kilka sekund) OTS łączy się sam. Po stronie TAK Servera nie ma tego problemu:
+łączy się ponownie co `reconnectInterval`, także po przerwie 45 s.
+
+### TAK Server nic nie wysyła bez grup federacji
+
+Federata TAK Servera bez przypisanych grup łączy się i przechodzi stan `SERVING`, ale ruch nie
+płynie w żadną stronę. Administrator TAK Servera musi przypisać grupy federatowi albo jego CA.
+To dotyczy obu kierunków połączenia.
+
+### Odnowiony certyfikat partnera TAK to nowy federat bez grup
+
+TAK Server identyfikuje federata po odcisku SHA-256 certyfikatu klienta. Po odnowieniu certyfikatu
+powstaje nowy federat bez grup. Ruch wraca dopiero po przypisaniu grup. Jeśli administrator
+TAK Servera ustawi grupy per CA (`federatecagroups`), nowy federat dostaje je automatycznie.
+
+### Wgranie albo usunięcie CA restartuje serwer v2 TAK Servera
+
+Zmiana magazynu CA federacji w TAK Serverze zrywa wszystkie sesje v2 tego serwera.
+Połączenia wracają same po czasie ponowienia.
+
+### Partner z pośrednim urzędem certyfikacji
+
+Gdy partner podpisuje certyfikaty pośrednim CA, w polu CA wklej pakiet: certyfikat główny
+i wszystkie pośrednie. Samo główne CA nie wystarcza do rozpoznania partnera.

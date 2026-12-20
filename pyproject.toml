@@ -1,6 +1,6 @@
 [project]
 name = "ots-federation"
-version = "0.1.0"
+version = "0.2.0"
 description = "Federation of OpenTAKServer instances: plugin and standalone daemon"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -41,6 +41,9 @@ daemon = [
   "prometheus-client==0.26.0",
   "idna==3.20",
   "typing_extensions==4.16.0",
+  "cryptography==50.0.1",
+  "cffi==2.1.1",
+  "pycparser==3.12",
 ]
 dev = ["pytest>=8.0", "flask>=3.0", "cryptography>=42", "opentakserver==1.8.3"]
 

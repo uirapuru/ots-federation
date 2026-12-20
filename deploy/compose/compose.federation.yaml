@@ -7,7 +7,7 @@
 
 # Obraz OTS z wtyczką ots-federation (scripts/build.sh --images).
 x-federation-ots-image: &federation-ots-image
-  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.1.0}"
+  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.2.0}"
 
 services:
   ots:
@@ -36,17 +36,31 @@ services:
   eud_tcp:
     <<: *federation-ots-image
 
+  # Tryb subprocess: demon działa w kontenerze ots, więc port roli serwera musi publikować
+  # kontener ots. Dodaj w swoim pliku (numer taki jak port roli na ekranie wtyczki):
+  #   services:
+  #     ots:
+  #       ports: ["9001:9001"]
+  #
   # Opcjonalnie: osobny demon (tryb external) zamiast demona w kontenerze ots.
   # Wtedy ustaw w .env trzy zmienne usługi ots z komentarza wyżej i zmienne demona
   # (opis w docs/install.md). Uruchomienie: --profile external.
   federation-daemon:
-    image: "${OTS_FEDERATION_DAEMON_IMAGE:-ots-federation/daemon:0.1.0}"
+    image: "${OTS_FEDERATION_DAEMON_IMAGE:-ots-federation/daemon:0.2.0}"
     profiles: ["external"]
     restart: unless-stopped
+    ports:
+      # Tylko port roli serwera. Diagnostyki (9110) i metryk (9109) nie publikuj.
+      - "${OTS_FEDERATION_SERVER_PORT:-9001}:9001"
     environment:
       # Diagnostyka i metryki słuchają na wszystkich adresach kontenera, bo czyta je
       # kontener ots. Nie wystawiaj portów 9109 i 9110 na zewnątrz (brak sekcji ports).
       FED_DIAG_HOST: 0.0.0.0
+      # Rola serwera (połączenia przychodzące od partnerów). Demon słucha w kontenerze na 9001;
+      # port na hoście ustawia OTS_FEDERATION_SERVER_PORT (sekcja ports niżej). Serwer startuje
+      # dopiero, gdy włączysz rolę serwera na ekranie wtyczki (powstają server.crt i server.key).
+      FED_SERVER_PORT: "9001"
+      FED_SERVER_BIND: "${OTS_FEDERATION_SERVER_BIND:-0.0.0.0}"
       FED_ENV_NAME: "${OTS_FEDERATION_ENV_NAME:?Ustaw OTS_FEDERATION_ENV_NAME}"
       FED_HUB_ADDRESS: "${OTS_FEDERATION_HUB_ADDRESS:?Ustaw OTS_FEDERATION_HUB_ADDRESS}"
       FED_HUB_SERVER_NAME: "${OTS_FEDERATION_HUB_SERVER_NAME:?Ustaw OTS_FEDERATION_HUB_SERVER_NAME}"

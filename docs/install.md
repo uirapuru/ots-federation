@@ -81,7 +81,95 @@ Hasło konta technicznego `fed_daemon` demon czyta z pliku `FED_OTS_ADMIN_PASSWO
 (`/app/ots/federation/daemon-admin.secret`), który zakłada wtyczka. Brak lub pusty plik:
 demon czeka bezczynnie i co 5 s czyta ustawienia od nowa; gdy wtyczka utworzy plik, demon startuje sam. Obraz demona działa jako uid 1000, gid 1024, jak użytkownik `ots` w obrazie OTS.
 
+## Rola serwera i połączenia bezpośrednie
+
+Połączenie bezpośrednie łączy nasz serwer z serwerem partnera bez huba. Są dwa kierunki:
+
+- wychodzące: nasz demon łączy się z adresem partnera,
+- przychodzące: partner łączy się z naszym serwerem federacji (rola serwera).
+
+Rolę serwera włączasz na ekranie wtyczki, w zakładce „Serwer i hub”, polem „Przyjmuj połączenia od partnerów”. Wtyczka zakłada wtedy certyfikat serwera
+(`server.crt`, `server.key`) z nazwą serwera w SAN i zapisuje port. Demon startuje serwer gRPC
+tylko wtedy, gdy oba pliki istnieją. Wyłączenie roli usuwa oba pliki, a demon zamyka serwer.
+
+### Port roli serwera
+
+Port musi być dostępny dla partnera. Domyślnie 9001.
+
+- Tryb `subprocess`: demon działa w kontenerze `ots`, więc ten kontener musi publikować port.
+  Dodaj w swoim pliku Compose do usługi `ots` sekcję `ports: ["9001:9001"]`. Port po prawej stronie
+  to port wpisany na ekranie wtyczki. Adres nasłuchu zmienia `OTS_FEDERATION_SERVER_BIND`
+  (domyślnie `0.0.0.0`).
+- Tryb `external`: port publikuje kontener `federation-daemon`. Fragment Compose ustawia w nim
+  `FED_SERVER_PORT=9001` i `FED_SERVER_BIND` z `OTS_FEDERATION_SERVER_BIND`. Port na hoście wybierasz
+  zmienną `OTS_FEDERATION_SERVER_PORT` (domyślnie 9001). W tym trybie przełącznik roli na ekranie
+  wtyczki decyduje tylko o tym, czy istnieją pliki certyfikatu. Port, który wtyczka pokazuje
+  partnerowi, ustaw na ten sam numer co `OTS_FEDERATION_SERVER_PORT`.
+
+Otwórz ten port w zaporze serwera i w zaporze sieci (grupa zabezpieczeń). Portów 9109 i 9110 nie otwieraj.
+
+### Dane dla partnera
+
+Przekaż administratorowi partnera:
+
+1. Nasze CA (przycisk „Pobierz nasze CA” na ekranie wtyczki albo `GET /api/plugins/ots-federation/export-ca`).
+2. Nazwę serwera. Jest w SAN naszego certyfikatu serwera.
+3. Adres i port serwera federacji (sekcja „Dane dla partnera”, API `GET /api/plugins/ots-federation/connection`).
+4. Odcisk CA, żeby mógł sprawdzić, że dostał właściwy plik.
+
+Od partnera dostajesz jego CA w formacie PEM. Jeśli certyfikaty partnera podpisał pośredni urząd
+certyfikacji, wklej pakiet: certyfikat główny i wszystkie pośrednie. Samo główne CA nie wystarcza.
+Wtyczka uznaje za partnera tylko tego, kto przedstawi certyfikat z wklejonego pakietu.
+
+### Etykiety grup partnera
+
+Pole „grupy partnera” (`partner_groups`) zawiera nazwy grup, które partner wysyła i oczekuje.
+Nasze zdarzenia wychodzą z grupą federacji i z tymi etykietami. OTS 1.8.3 przyjmuje zdarzenie tylko
+wtedy, gdy jedna z etykiet równa się nazwie jego grupy OUT. Wpisz więc nazwę grupy OUT partnera.
+
+### Administrator TAK Server 5.8 po drugiej stronie
+
+Wszystkie kroki można wykonać też w interfejsie TAK Servera (Federation, Federate Certificate
+Authorities i Groups). Poniżej odpowiedniki REST, wywoływane certyfikatem administratora.
+
+Partner łączy się do nas (TAK Server jest klientem):
+
+1. Wgraj nasze CA: `POST /Marti/api/federatecertificates`, formularz multipart, pole `file`.
+   Wgranie restartuje serwer v2 TAK Servera i zrywa wszystkie jego sesje v2.
+2. Przypisz grupy dla tego CA: `POST /Marti/api/federatecagroups` z treścią
+   `{"caId":"<SHA-256 CA>","group":"__ANON__","direction":"BOTH"}`. Grupy ustawione per CA
+   dostaje każdy przyszły federat tego CA.
+3. Dodaj połączenie wychodzące: `POST /Marti/api/outgoingconnections` z treścią
+   `{"displayName":"nazwa_serwera","address":"<nasz adres>","port":9001,"enabled":true,"protocolVersion":2,"reconnectInterval":15,"unlimitedRetries":true,"tls":true}`.
+   Nazwa wyświetlana nie może zawierać znaku `-` (użyj `_`). Protokół musi mieć wartość 2.
+4. Sprawdź stan: `GET /Marti/api/outgoingconnections` (pola `connectionStatusValue`, `lastError`).
+
+Bez przypisanych grup połączenie działa, ale TAK Server nic nie wysyła.
+
+Nasz serwer łączy się do TAK Servera (jest serwerem):
+
+1. Wgraj nasze CA tym samym wywołaniem `POST /Marti/api/federatecertificates`.
+2. Przypisz grupy dla CA (`federatecagroups`) albo dla federatu (`POST /Marti/api/federategroups`).
+3. Podaj nam adres, port federacji v2 (domyślnie 9001) i pakiet CA TAK Servera.
+   TAK Server tworzy federata sam przy pierwszym połączeniu, bez zatwierdzania.
+
+TAK Server nie sprawdza nazwy hosta naszego certyfikatu, ale wymaga naszego CA w swoim magazynie.
+
+### Administrator OTS 1.8.3 bez wtyczki po drugiej stronie
+
+W wbudowanej federacji OTS (`/api/federation/*`) administrator partnera robi to:
+
+1. Wgrywa nasze CA (`POST /api/federation/certificate`, plik w polu `cert_file`).
+2. Zakłada federata z `common_name` równym nazwie serwera z naszego SAN. OTS sprawdza SAN, nie CN
+   certyfikatu, więc inna wartość kończy się błędem `Hostname Verification Check failed`.
+3. Zakłada połączenie z adresem i portem naszego serwera i ustawia `auth_token_type` (pole wymagane,
+   np. `automatic`).
+4. Ustawia grupy IN i OUT. Nazwa grupy OUT musi równać się jednej z naszych `partner_groups`.
+5. Włącza połączenie.
+
+Po dłuższym wyłączeniu naszego serwera `fed_daemon` OTS 1.8.3 nie łączy się sam (zob. znane ograniczenia).
+
 ## Sprawdzenie
 
-    docker run --rm --entrypoint /app/venv/bin/python ots-federation/ots:0.1.0 -m pip check
+    docker run --rm --entrypoint /app/venv/bin/python ots-federation/ots:0.2.0 -m pip check
     RUN_DOCKER=1 .venv/bin/pytest tests/test_build.py -q
