@@ -149,7 +149,7 @@ Bez przypisanych grup połączenie działa, ale TAK Server nic nie wysyła.
 Wymagania po stronie TAK Servera 5.8:
 
 - Federacja v2 jest włączona w `CoreConfig.xml`: `<federation enableFederation="true">` i w
-  `<federation-server ...>` atrybuty `v2enabled="true"` oraz `v2port="9001"`.
+  `<federation-server ...>` atrybut `v2port="9001"` (`v2enabled` ma wartość domyślną `true`; konfiguracja próby miała go wpisany jawnie, a `v1enabled="false"`).
 - Plik `CoreConfig.xml` jest zapisywalny dla użytkownika TAK Servera. Inaczej zmiany z REST
   (federaci, grupy, połączenia wychodzące) żyją tylko w pamięci i giną po restarcie.
 
@@ -170,14 +170,14 @@ TAK Server nie sprawdza nazwy hosta naszego certyfikatu, ale wymaga naszego CA w
 
 W wbudowanej federacji OTS (`/api/federation/*`) administrator partnera robi to:
 
-1. Zakłada grupę OTS (`POST /api/groups`) i użytkownika, który ją widzi, z członkostwem IN i OUT
+1. Zakłada grupę OTS (`POST /api/groups`) i użytkownika (np. `fedviewer`), który ją widzi, z członkostwem IN i OUT
    (`PUT /api/groups`, pole `direction`). Użytkownik potrzebuje certyfikatu (`POST /api/certificate`).
 2. Wgrywa nasze CA (`POST /api/federation/certificate`, plik w polu `cert_file`).
 3. Tworzy federata (`POST /api/federation/federate`) z odpowiedzi z kroku 2, z `automatic_group_mapping: true`
    i `common_name` równym nazwie serwera z naszego SAN. OTS sprawdza SAN, nie CN certyfikatu,
    więc inna wartość kończy się błędem `Hostname Verification Check failed`.
 4. Zakłada połączenie (`POST /api/federation`) z adresem i portem naszego serwera, `protocol_version: "2"`
-   i `auth_token_type` (pole wymagane, np. `automatic`), z `enabled: false`.
+   i `auth_token_type` (pole wymagane, np. `automatic`), z `enabled: false` oraz z `federate_id` federata z kroku 3.
 5. Przypisuje grupę do połączenia dla kierunków IN i OUT (`PUT /api/federation/groups`). Nazwa grupy OUT
    musi równać się jednej z naszych `partner_groups`. Bez `automatic_group_mapping` OTS nie odwzorowuje etykiet.
 6. Włącza połączenie (`PATCH /api/federation`, `enabled: true`).
