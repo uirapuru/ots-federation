@@ -8,9 +8,9 @@ import grpc
 import pytest
 
 from ots_federation_daemon.hub_link import MAX_RECEIVE_BYTES
-from ots_federation_daemon.links import LinkUnavailable
+from ots_federation_daemon.links import LinkUnavailable, RolUnsupported
 from ots_federation_daemon.proto import fig_pb2, fig_pb2_grpc
-from ots_federation_daemon.server import FederationServer, InboundPeer
+from ots_federation_daemon.server import FederationServer, InboundPeer, ServerSession
 from tests.daemon import pki
 from tests.daemon.fake_hub import wait_until
 
@@ -191,6 +191,7 @@ def test_events_both_ways():
 
             # ROL both ways
             rol_call = stub.ClientROLStream(subscription())
+            await wait_until(lambda: session.rol_attached)
             send_rol = asyncio.create_task(session.send_rol(fig_pb2.ROL(program="out-rol")))
             got = await asyncio.wait_for(rol_call.read(), 5)
             assert got.program == "out-rol"
@@ -223,7 +224,9 @@ def test_unsupported_methods_are_unimplemented():
             stub = fig_pb2_grpc.FederatedChannelStub(channel)
             for call in (lambda: stub.SendOneBlob(fig_pb2.BinaryBlob()),
                          lambda: stub.getIdentity(fig_pb2.Empty()),
-                         lambda: stub.Getx509Identity(fig_pb2.Empty())):
+                         lambda: stub.Getx509Identity(fig_pb2.Empty()),
+                         lambda: stub.GetAuthTokenByX509(fig_pb2.BinaryBlob()),
+                         lambda: stub.BinaryMessageStream(_one(fig_pb2.BinaryBlob()))):
                 with pytest.raises(grpc.aio.AioRpcError) as caught:
                     await call()
                 assert caught.value.code() == grpc.StatusCode.UNIMPLEMENTED
@@ -449,7 +452,52 @@ def test_send_without_session_raises_link_unavailable():
     run(h, scenario)
 
 
+async def _one(message):
+    yield message
+
+
 def test_pending_send_fails_when_session_ends():
+    async def scenario():
+        session = ServerSession("FED-AAAA", b"", "ipv4:x", 0.0)
+        # no ClientEventStream consumes the queue, so the event waits until the session ends
+        pending = asyncio.create_task(session.send(event("stuck")))
+        await asyncio.sleep(0.05)
+        session.close()
+        with pytest.raises(LinkUnavailable):
+            await asyncio.wait_for(pending, 5)
+
+    asyncio.run(scenario())
+
+
+def test_timed_out_event_is_not_sent_later():
+    async def scenario():
+        session = ServerSession("FED-AAAA", b"", "ipv4:x", 0.0)
+        with pytest.raises(LinkUnavailable):
+            await session.send(event("late"), timeout=0.1)
+        stream = session.stream_events()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(stream.__anext__(), 0.3)
+        session.close()
+
+    asyncio.run(scenario())
+
+
+def test_timed_out_rol_is_not_sent_later():
+    async def scenario():
+        session = ServerSession("FED-AAAA", b"", "ipv4:x", 0.0)
+        session._rol_streams = 1  # a ClientROLStream that does not read (stuck partner)
+        with pytest.raises(LinkUnavailable) as caught:
+            await session.send_rol(fig_pb2.ROL(program="late"), timeout=0.1)
+        assert not isinstance(caught.value, RolUnsupported)
+        assert session._rols.empty()
+        session.close()
+
+    asyncio.run(scenario())
+
+
+def test_rol_without_rol_stream_fails_fast():
+    """OTS 1.8.3 never opens ClientROLStream: send_rol must not wait 30 s."""
+    assert not issubclass(RolUnsupported, LinkUnavailable)
     m = material()
     h = Harness({"FED-AAAA": peer("FED-AAAA", m.ca_a)})
 
@@ -458,27 +506,59 @@ def test_pending_send_fails_when_session_ends():
             reader = EventReader(channel)
             await wait_until(lambda: h.server.session("FED-AAAA") is not None)
             session = h.server.session("FED-AAAA")
-            # nobody reads ClientROLStream, so the ROL stays queued until the session ends
-            pending = asyncio.create_task(session.send_rol(fig_pb2.ROL(program="stuck")))
-            await asyncio.sleep(0.1)
+            with pytest.raises(RolUnsupported):
+                await asyncio.wait_for(session.send_rol(fig_pb2.ROL(program="x")), 1)
+            assert session._rols.empty()
+            # attached and then closed again: fails fast as well
+            rol_call = fig_pb2_grpc.FederatedChannelStub(channel).ClientROLStream(subscription())
+            await wait_until(lambda: session.rol_attached)
+            rol_call.cancel()
+            await wait_until(lambda: not session.rol_attached)
+            with pytest.raises(RolUnsupported):
+                await asyncio.wait_for(session.send_rol(fig_pb2.ROL(program="y")), 1)
             reader.call.cancel()
-            with pytest.raises(LinkUnavailable):
-                await asyncio.wait_for(pending, 5)
 
     run(h, scenario)
 
 
-def test_send_timeout_raises_link_unavailable():
+@pytest.mark.parametrize("change", ["removed", "ca_changed"])
+@pytest.mark.parametrize("rpc", ["ServerEventStream", "ServerROLStream"])
+def test_open_inbound_stream_stops_after_refresh(change, rpc):
+    """TAK keeps one ServerEventStream for the whole connection."""
     m = material()
     h = Harness({"FED-AAAA": peer("FED-AAAA", m.ca_a)})
 
     async def scenario():
         async with h.channel(m.client_a) as channel:
-            reader = EventReader(channel)
-            await wait_until(lambda: h.server.session("FED-AAAA") is not None)
-            with pytest.raises(LinkUnavailable):
-                await h.server.session("FED-AAAA").send_rol(fig_pb2.ROL(program="x"), timeout=0.2)
-            reader.call.cancel()
+            outgoing: asyncio.Queue = asyncio.Queue()
+
+            async def messages():
+                while True:
+                    item = await outgoing.get()
+                    if item is None:
+                        return
+                    yield item
+
+            if rpc == "ServerEventStream":
+                make = lambda uid: event(uid)
+                delivered = lambda: [uid for _, uid in h.events]
+            else:
+                make = lambda uid: fig_pb2.ROL(program=uid)
+                delivered = lambda: [p for _, p in h.rols]
+            call = getattr(fig_pb2_grpc.FederatedChannelStub(channel), rpc)(messages())
+            await outgoing.put(make("first"))
+            await wait_until(lambda: delivered() == ["first"])
+            if change == "removed":
+                del h.partners["FED-AAAA"]
+            else:
+                h.partners["FED-AAAA"] = peer("FED-AAAA", m.ca_b)
+            h.server.refresh()
+            await outgoing.put(make("second"))
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await asyncio.wait_for(call, 5)
+            assert caught.value.code() == grpc.StatusCode.PERMISSION_DENIED
+            await asyncio.sleep(0.1)
+            assert delivered() == ["first"]
 
     run(h, scenario)
 

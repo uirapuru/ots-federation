@@ -42,7 +42,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from ots_federation_daemon.hub_link import MAX_RECEIVE_BYTES, SEND_TIMEOUT_S, VERSION
-from ots_federation_daemon.links import LinkUnavailable
+from ots_federation_daemon.links import LinkUnavailable, RolUnsupported
 from ots_federation_daemon.names import server_id, sidecar_common_name
 from ots_federation_daemon.proto import fig_pb2, fig_pb2_grpc
 
@@ -74,6 +74,7 @@ class ServerSession:
         self._events: asyncio.Queue = asyncio.Queue()
         self._rols: asyncio.Queue = asyncio.Queue()
         self._closed = asyncio.Event()
+        self._rol_streams = 0
 
     @property
     def connected(self) -> bool:
@@ -83,12 +84,28 @@ class ServerSession:
         return {"peer": self.peer, "connected": self.connected,
                 "connected_since": self.connected_since if self.connected else None}
 
+    @property
+    def rol_attached(self) -> bool:
+        """True while the partner has ClientROLStream open on this connection."""
+        return self._rol_streams > 0
+
     async def send(self, event: fig_pb2.FederatedEvent, *, timeout: float = SEND_TIMEOUT_S) -> None:
-        """Returns once the event was written to ClientEventStream, else LinkUnavailable."""
+        """Returns once the event was written to ClientEventStream, else LinkUnavailable.
+
+        A timed-out event is taken out of the queue, but one already being written
+        when the timeout hit may still reach the partner; the caller requeues it, so
+        delivery is at-least-once, as with HubLink.send.
+        """
         await self._enqueue(self._events, event, timeout)
 
     async def send_rol(self, program: fig_pb2.ROL, *, timeout: float = SEND_TIMEOUT_S) -> None:
-        """Like send(), into ClientROLStream."""
+        """Like send(), into ClientROLStream.
+
+        Without an open ClientROLStream (OTS 1.8.3 never opens one) it raises
+        RolUnsupported at once and queues nothing.
+        """
+        if not self._closed.is_set() and not self.rol_attached:
+            raise RolUnsupported(f"{self.group} has no ClientROLStream open")
         await self._enqueue(self._rols, program, timeout)
 
     async def _enqueue(self, queue: asyncio.Queue, item, timeout: float) -> None:
@@ -99,15 +116,31 @@ class ServerSession:
         try:
             await asyncio.wait_for(done, timeout)
         except TimeoutError as exc:
+            self._purge(queue)
             raise LinkUnavailable(f"{self.group} did not take the message in time") from exc
+
+    @staticmethod
+    def _purge(queue: asyncio.Queue) -> None:
+        """Drops entries whose sender gave up (cancelled future) from the queue."""
+        kept = []
+        while not queue.empty():
+            entry = queue.get_nowait()
+            if not entry[1].done():
+                kept.append(entry)
+        for entry in kept:
+            queue.put_nowait(entry)
+
+    @staticmethod
+    def _fail_all(queue: asyncio.Queue, error: Exception) -> None:
+        while not queue.empty():
+            _, done = queue.get_nowait()
+            if not done.done():
+                done.set_exception(error)
 
     def close(self) -> None:
         self._closed.set()
         for queue in (self._events, self._rols):
-            while not queue.empty():
-                _, done = queue.get_nowait()
-                if not done.done():
-                    done.set_exception(LinkUnavailable(f"inbound session of {self.group} closed"))
+            self._fail_all(queue, LinkUnavailable(f"inbound session of {self.group} closed"))
 
     async def wait_closed(self) -> None:
         await self._closed.wait()
@@ -117,8 +150,14 @@ class ServerSession:
             yield item
 
     async def stream_rols(self):
-        async for item in self._pump(self._rols):
-            yield item
+        self._rol_streams += 1
+        try:
+            async for item in self._pump(self._rols):
+                yield item
+        finally:
+            self._rol_streams -= 1
+            if not self._rol_streams:
+                self._fail_all(self._rols, RolUnsupported(f"{self.group} closed ClientROLStream"))
 
     async def _pump(self, queue: asyncio.Queue):
         """Yields queued items until the session closes; same done contract as HubLink._pump."""
@@ -134,9 +173,10 @@ class ServerSession:
             if not getter.done() or getter.cancelled():
                 return
             item, done = getter.result()
+            if done.done():
+                continue  # sender timed out - never deliver
             if self._closed.is_set():
-                if not done.done():
-                    done.set_exception(LinkUnavailable(f"inbound session of {self.group} closed"))
+                done.set_exception(LinkUnavailable(f"inbound session of {self.group} closed"))
                 return
             try:
                 yield item
@@ -173,6 +213,8 @@ def _issued_by(child: x509.Certificate, parent: x509.Certificate) -> bool:
 def _chains_to(leaf: x509.Certificate, sent: list[x509.Certificate],
                anchors: list[x509.Certificate]) -> bool:
     """True if leaf reaches an anchor directly or through certificates the peer sent."""
+    # Validity dates and CA flags of the sent certs are not re-checked here: TLS has
+    # already verified the peer's chain; this only picks which pinned bundle it ends in.
     current, used = leaf, set()
     for _ in range(MAX_CHAIN_DEPTH):
         if any(_issued_by(current, anchor) for anchor in anchors):
@@ -186,6 +228,10 @@ def _chains_to(leaf: x509.Certificate, sent: list[x509.Certificate],
 
 
 class FederationServer(fig_pb2_grpc.FederatedChannelServicer):
+    """identity() and partners() are also called on a gRPC core thread (the TLS
+    fetcher, once per handshake): they must be cheap and thread-safe, e.g. reads
+    of an immutable snapshot."""
+
     def __init__(self, *, bind: str, port: int,
                  identity: Callable[[], tuple[bytes, bytes]],
                  partners: Callable[[], Mapping[str, InboundPeer]],
@@ -318,6 +364,15 @@ class FederationServer(fig_pb2_grpc.FederatedChannelServicer):
         self._touch(partner.group)
         return partner
 
+    async def _recheck(self, partner: InboundPeer, context) -> None:
+        """Per message on long-lived streams: the federation must still exist with
+        the same pinned CA (refresh() only ends sessions, not inbound streams)."""
+        current = self._partners().get(partner.group)
+        if current is None or current.ca_pem != partner.ca_pem:
+            logger.warning("Stream from %s refused: federation %s removed or its CA changed",
+                           context.peer(), partner.group)
+            await context.abort(grpc.StatusCode.PERMISSION_DENIED, "federation removed or its CA changed")
+
     # --- sessions --------------------------------------------------------
 
     def _touch(self, group: str) -> None:
@@ -401,6 +456,7 @@ class FederationServer(fig_pb2_grpc.FederatedChannelServicer):
     async def ServerEventStream(self, request_iterator, context):
         partner = await self._authorize(context)
         async for event in request_iterator:
+            await self._recheck(partner, context)
             await self._deliver(partner.group, event)
         return self._subscription
 
@@ -420,6 +476,7 @@ class FederationServer(fig_pb2_grpc.FederatedChannelServicer):
     async def ClientFederateGroupsStream(self, request_iterator, context):
         partner = await self._authorize(context)
         async for _ in request_iterator:
+            await self._recheck(partner, context)
             self._touch(partner.group)
         return self._subscription
 
@@ -434,6 +491,7 @@ class FederationServer(fig_pb2_grpc.FederatedChannelServicer):
     async def ServerROLStream(self, request_iterator, context):
         partner = await self._authorize(context)
         async for program in request_iterator:
+            await self._recheck(partner, context)
             self._touch(partner.group)
             try:
                 await self._on_rol(partner.group, program)

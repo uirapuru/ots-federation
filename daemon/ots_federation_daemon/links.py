@@ -16,6 +16,12 @@ class LinkUnavailable(Exception):
     """The group's link is missing or not connected - the message must be requeued."""
 
 
+class RolUnsupported(Exception):
+    """The link cannot carry ROL at all (an inbound OTS 1.8.3 partner never opens
+    ClientROLStream). Not a LinkUnavailable: requeueing would hold the group forever,
+    the caller counts the program as dropped instead. Nothing was queued."""
+
+
 class FederationLink(Protocol):
     # "hub" | "outbound" | "inbound" (shown in GET /status)
     kind: str
