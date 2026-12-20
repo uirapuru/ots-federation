@@ -141,12 +141,16 @@ def _ca_bundle(value) -> str:
     return "".join(c.public_bytes(Encoding.PEM).decode("ascii") for c in certificates)
 
 
-def _first_ca_digest(pem: str) -> str | None:
-    """SHA-256 of the first certificate of a bundle: one partner CA, one direct federation."""
+def _ca_digests(pem: str | bytes | None) -> frozenset[str]:
+    """SHA-256 of every certificate of a bundle. The daemon maps an inbound partner to exactly
+    one federation by its bundle, so two bundles sharing any certificate cannot coexist."""
+    if not pem:
+        return frozenset()
+    data = pem.encode("utf-8") if isinstance(pem, str) else pem
     try:
-        return x509.load_pem_x509_certificate(pem.encode("utf-8")).fingerprint(hashes.SHA256()).hex()
+        return frozenset(c.fingerprint(hashes.SHA256()).hex() for c in x509.load_pem_x509_certificates(data))
     except ValueError:
-        return None
+        return frozenset()
 
 
 def parse_address(value) -> tuple[str, int]:
@@ -455,17 +459,24 @@ class FederationService:
             fields["partner_groups"] = _partner_groups(body.get("partner_groups"))
         return fields
 
-    @staticmethod
-    def _check_direct(state: State, federation: Federation) -> None:
+    def _check_direct(self, state: State, federation: Federation) -> None:
         """Rules of a direct federation against the rest of the state (inside change())."""
         if federation.direction == "outbound" and not state.server_name:
             # The partner knows us by the name in our client certificate.
             raise Rejected(422, "server_name_required")
         if federation.direction == "inbound" and not state.server_role.enabled:
             raise Rejected(422, "server_role_disabled")
-        digest = _first_ca_digest(federation.partner_ca_pem)
+        digests = _ca_digests(federation.partner_ca_pem)
+        ours = _ca_digests(state.hub.ca_pem if state.hub is not None else None)
+        try:
+            ours |= _ca_digests((self.root / "ca" / "ca.pem").read_bytes())
+        except OSError:
+            pass
+        if digests & ours:
+            # Trusting our own CA or the hub CA would let anyone holding one of their certificates in.
+            raise Rejected(409, "partner_ca_own")
         if any(f.link == "direct" and f.group != federation.group
-               and _first_ca_digest(f.partner_ca_pem) == digest for f in state.federations):
+               and digests & _ca_digests(f.partner_ca_pem) for f in state.federations):
             raise Rejected(409, "partner_ca_taken")
         FederationService._check_partner_groups(state, federation)
 

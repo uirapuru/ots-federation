@@ -850,3 +850,30 @@ def test_reconnect_hint_in_both_languages_on_the_screen(client_admin):
     polish = client_admin.get("/ui", **{"Accept-Language": "pl"}).get_data(as_text=True)
     assert str(escape(MESSAGES["en"]["viewers_reconnect_hint"])) in english
     assert str(escape(MESSAGES["pl"]["viewers_reconnect_hint"])) in polish
+
+
+def test_partner_ca_overlapping_bundles_taken(client_admin, env, tmp_path):
+    """The daemon maps a partner by its CA bundle; a shared certificate would deny both forever."""
+    root = _ca(tmp_path, "shared-root")[0].decode()
+    first = _ca(tmp_path, "inter-one")[0].decode() + root
+    assert _direct(client_admin, first).status_code == 201
+    # Different first certificate, shared root further down: still the same CA.
+    second = _ca(tmp_path, "inter-two")[0].decode() + root
+    _assert_error(_direct(client_admin, second, incoming_group="second"), 409, "partner_ca_taken")
+    other = _direct(client_admin, _ca(tmp_path, "unrelated")[0].decode(), incoming_group="other")
+    assert other.status_code == 201
+    group = other.get_json()["federation"]["group"]
+    _assert_error(client_admin.send("PUT", f"/federations/{group}/link", {"partner_ca_pem": root}),
+                  409, "partner_ca_taken")
+    assert len(StateStore(env["root"]).load().federations) == 2
+
+
+def test_partner_ca_cannot_be_our_ca_or_hub_ca(client_admin, env, partner_ca, tmp_path):
+    hub_ca = _ca(tmp_path, "hub")[0].decode()
+    assert client_admin.send("PUT", "/hub", {"address": "hub.example:9102", "server_name": "hub.example",
+                                             "ca_pem": hub_ca}).status_code == 200
+    _direct(client_admin, partner_ca)  # creates our federation CA
+    ours = (env["root"] / "ca" / "ca.pem").read_text()
+    for bad in (ours, partner_ca + ours, hub_ca, _ca(tmp_path, "x")[0].decode() + hub_ca):
+        _assert_error(_direct(client_admin, bad, incoming_group="bad"), 409, "partner_ca_own")
+    assert len(StateStore(env["root"]).load().federations) == 1

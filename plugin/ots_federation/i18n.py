@@ -41,6 +41,7 @@ MESSAGES = {
         "bad_partner_server_name": "The partner TLS name uses letters, digits, . and - only. "
                                    "Leave it empty when the partner connects to us.",
         "partner_ca_taken": "Another direct federation already trusts this partner CA. One partner CA, one direct federation.",
+        "partner_ca_own": "This bundle contains our own federation CA or the hub CA. Paste the partner's CA.",
         "server_role_disabled": "The partner can connect to us only with the server role on. Turn it on under Server and hub.",
         "bad_port": "The port is a number from 1 to 65535.",
         "bad_server_role": "Choose whether the server role is on or off.",
@@ -189,6 +190,7 @@ MESSAGES = {
         "bad_partner_server_name": "Nazwa TLS partnera to tylko litery, cyfry, . i -. "
                                    "Gdy partner łączy się do nas, zostaw ją pustą.",
         "partner_ca_taken": "Inna federacja bezpośrednia już ufa temu CA partnera. Jedno CA partnera to jedna federacja bezpośrednia.",
+        "partner_ca_own": "Ten pakiet zawiera nasze CA federacji albo CA huba. Wklej CA partnera.",
         "server_role_disabled": "Partner połączy się do nas tylko przy włączonej roli serwera. Włącz ją w zakładce Serwer i hub.",
         "bad_port": "Port to liczba od 1 do 65535.",
         "bad_server_role": "Wybierz, czy rola serwera ma być włączona.",
