@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import io
+import ipaddress
 import json
 import logging
 import re
@@ -25,6 +26,8 @@ from pathlib import Path
 from typing import Callable
 
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import NameOID
 from flask import Blueprint, Response, jsonify, render_template, request
 from markupsafe import Markup
@@ -32,7 +35,7 @@ from markupsafe import Markup
 from .daemon_files import write_daemon_files
 from .i18n import MESSAGES, pick_language, text
 from .pki import CaMissing, ensure_federation_ca, fingerprint, issue_hub_identity, issue_server_identity
-from .state import Federation, HubSettings, Scope, State, StateError, StateStore
+from .state import Federation, HubSettings, Scope, ServerRole, State, StateError, StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +51,16 @@ CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 MAX_MISSION_NAME = 128  # same rule as ots_federation_daemon.federations.valid_mission_name
 TECH_PREFIX = "fed_"
 SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+# Same as ots_federation_daemon.federations.HOSTNAME_PATTERN (RFC 1123 host name).
+HOSTNAME_PATTERN = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+LINKS = ("hub", "direct")
+DIRECTIONS = ("outbound", "inbound")
 INCOMING_PREFIX = "partner-"
 MAX_PARTNER = 64
 MAX_PEM = 16384
+MAX_PEM_BUNDLE = 65536  # root plus intermediates of a direct partner
 IDENTITY_RENEW_DAYS = 30
 DIAG_TIMEOUT = 4
 PROBE_TIMEOUT = 8
@@ -110,6 +120,76 @@ def _pem(value, code: str) -> str:
     except ValueError:
         raise Rejected(422, code) from None
     return pem
+
+
+def _ca_bundle(value) -> str:
+    """Partner CA bundle of a direct federation: one or more certificates, each a CA. Stored
+    re-encoded, so text around the PEM blocks never reaches the daemon."""
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_PEM_BUNDLE:
+        raise Rejected(422, "bad_partner_ca")
+    try:
+        certificates = x509.load_pem_x509_certificates(value.strip().encode("utf-8"))
+    except ValueError:
+        raise Rejected(422, "bad_partner_ca") from None
+    for certificate in certificates:
+        try:
+            constraints = certificate.extensions.get_extension_for_class(x509.BasicConstraints).value
+        except (x509.ExtensionNotFound, ValueError):
+            raise Rejected(422, "bad_partner_ca") from None
+        if not constraints.ca:
+            raise Rejected(422, "bad_partner_ca")
+    return "".join(c.public_bytes(Encoding.PEM).decode("ascii") for c in certificates)
+
+
+def _first_ca_digest(pem: str) -> str | None:
+    """SHA-256 of the first certificate of a bundle: one partner CA, one direct federation."""
+    try:
+        return x509.load_pem_x509_certificate(pem.encode("utf-8")).fingerprint(hashes.SHA256()).hex()
+    except ValueError:
+        return None
+
+
+def parse_address(value) -> tuple[str, int]:
+    """Copy of ots_federation_daemon.federations.parse_address: "host:port", IPv6 as
+    "[addr]:port", port 1-65535, RFC 1123 host name or IP literal. Raises Rejected(bad_address)."""
+    def bad() -> Rejected:
+        return Rejected(422, "bad_address")
+
+    if not isinstance(value, str):
+        raise bad()
+    if value.startswith("["):
+        host, sep, rest = value[1:].partition("]")
+        if not sep or not rest.startswith(":"):
+            raise bad()
+        port_text = rest[1:]
+        try:
+            if ipaddress.ip_address(host).version != 6:
+                raise bad()
+        except ValueError:
+            raise bad() from None
+    else:
+        host, sep, port_text = value.rpartition(":")
+        if not sep or ":" in host:
+            raise bad()
+        if not HOSTNAME_PATTERN.fullmatch(host):
+            raise bad()
+    if not (port_text.isascii() and port_text.isdigit()) or not 1 <= int(port_text) <= 65535:
+        raise bad()
+    return host, int(port_text)
+
+
+def _partner_server_name(value) -> str:
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str) or not HOSTNAME_PATTERN.fullmatch(value.strip()):
+        raise Rejected(422, "bad_partner_server_name")
+    return value.strip()
+
+
+def _port(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        raise Rejected(422, "bad_port")
+    return value
 
 
 def _names(value, pattern, code: str) -> tuple[str, ...]:
@@ -254,8 +334,9 @@ class DaemonClient:
     def drops(self, limit: int) -> dict:
         return self._json(self._diag + "/drops?" + urllib.parse.urlencode({"limit": limit}))
 
-    def probe(self) -> dict:
-        return self._json(self._diag + "/probe", method="POST", timeout=PROBE_TIMEOUT)
+    def probe(self, group: str | None = None) -> dict:
+        query = "" if group is None else "?" + urllib.parse.urlencode({"group": group})
+        return self._json(self._diag + "/probe" + query, method="POST", timeout=PROBE_TIMEOUT)
 
 
 # -- core ------------------------------------------------------------------------------
@@ -350,12 +431,63 @@ class FederationService:
                 return federation
         raise Rejected(404, "federation_not_found")
 
+    def _direct_fields(self, body: dict, direction: str, current: Federation | None = None) -> dict:
+        """Validated link fields of a direct federation; on update only the fields in body."""
+        fields: dict = {}
+        if current is None or "partner_address" in body:
+            address = body.get("partner_address")
+            if direction == "inbound":
+                if address not in (None, ""):
+                    raise Rejected(422, "bad_address")
+                fields["partner_address"] = ""
+            else:
+                parse_address(address)
+                fields["partner_address"] = address
+        if current is None or "partner_server_name" in body:
+            name = _partner_server_name(body.get("partner_server_name"))
+            if name and direction == "inbound":
+                raise Rejected(422, "bad_partner_server_name")
+            fields["partner_server_name"] = name
+        # An empty CA on update keeps the pinned one.
+        if current is None or body.get("partner_ca_pem") not in (None, ""):
+            fields["partner_ca_pem"] = _ca_bundle(body.get("partner_ca_pem"))
+        if "partner_groups" in body:
+            fields["partner_groups"] = _partner_groups(body.get("partner_groups"))
+        return fields
+
+    @staticmethod
+    def _check_direct(state: State, federation: Federation) -> None:
+        """Rules of a direct federation against the rest of the state (inside change())."""
+        if federation.direction == "outbound" and not state.server_name:
+            # The partner knows us by the name in our client certificate.
+            raise Rejected(422, "server_name_required")
+        if federation.direction == "inbound" and not state.server_role.enabled:
+            raise Rejected(422, "server_role_disabled")
+        digest = _first_ca_digest(federation.partner_ca_pem)
+        if any(f.link == "direct" and f.group != federation.group
+               and _first_ca_digest(f.partner_ca_pem) == digest for f in state.federations):
+            raise Rejected(409, "partner_ca_taken")
+        FederationService._check_partner_groups(state, federation)
+
     def create(self, body: dict, author: str) -> Federation:
         partner = body.get("partner")
         if not isinstance(partner, str) or not partner.strip() or len(partner.strip()) > MAX_PARTNER:
             raise Rejected(422, "bad_partner")
         partner = partner.strip()
-        partner_ca = _pem(body.get("partner_ca_pem"), "bad_partner_ca")
+        link = body.get("link") or "hub"
+        if link not in LINKS:
+            raise Rejected(422, "bad_link")
+        direct: dict = {}
+        if link == "direct":
+            direction = body.get("direction")
+            if direction not in DIRECTIONS:
+                raise Rejected(422, "bad_direction")
+            direct = {"direction": direction, **self._direct_fields(body, direction)}
+            partner_ca = direct.pop("partner_ca_pem")
+        else:
+            partner_ca = _pem(body.get("partner_ca_pem"), "bad_partner_ca")
+            if "partner_groups" in body:
+                direct["partner_groups"] = _partner_groups(body.get("partner_groups"))
         incoming = body.get("incoming_group")
         incoming = _incoming(incoming) if incoming not in (None, "") else None
         viewers = _viewers(body.get("viewers"))
@@ -375,15 +507,63 @@ class FederationService:
                 id=group.lower(), group=group, partner=partner, partner_ca_pem=partner_ca,
                 scope=Scope(), incoming_group=incoming_group,
                 tech_user=tech_user_for(group), created_by=author,
-                created_at=self._now().isoformat(timespec="seconds"))
+                created_at=self._now().isoformat(timespec="seconds"), link=link, **direct)
+            if link == "direct":
+                self._check_direct(state, federation)
+            elif federation.partner_groups:
+                self._check_partner_groups(state, federation)
             state.federations.append(federation)
             return federation
 
         federation = self.change(mutate)
         if viewers is not None:
             self._set_viewers(federation.incoming_group, viewers)
-        logger.info("Federation %s with %s created by %s", federation.group, partner, author)
+        logger.info("Federation %s with %s (%s %s) created by %s", federation.group, partner, link,
+                    federation.direction or "-", author)
         return federation
+
+    @staticmethod
+    def _check_partner_groups(state: State, federation: Federation) -> None:
+        taken = {g for f in state.federations if f.group != federation.group for g in f.partner_groups}
+        if taken & set(federation.partner_groups):
+            raise Rejected(422, "partner_group_taken")
+
+    def set_link(self, group: str, body: dict, author: str) -> Federation:
+        def mutate(state: State) -> Federation:
+            federation = self.find(state, group)
+            if federation.link != "direct":
+                raise Rejected(422, "not_direct")
+            for name, value in self._direct_fields(body, federation.direction, federation).items():
+                setattr(federation, name, value)
+            self._check_direct(state, federation)
+            return federation
+
+        federation = self.change(mutate)
+        logger.info("Federation %s link changed by %s: %s", group, author, federation.partner_address or "inbound")
+        return federation
+
+    def set_server_role(self, body: dict, author: str) -> tuple[ServerRole, bool]:
+        """Returns the role and whether the daemon must restart (its port is environment)."""
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise Rejected(422, "bad_server_role")
+        port = _port(body["port"]) if "port" in body else None
+
+        def mutate(state: State) -> tuple[ServerRole, bool]:
+            before = state.server_role
+            role = ServerRole(enabled, before.port if port is None else port)
+            if enabled and not state.server_name:
+                raise Rejected(422, "server_name_required")
+            if not enabled and any(f.link == "direct" and f.direction == "inbound" for f in state.federations):
+                raise Rejected(409, "inbound_federations_exist")
+            state.server_role = role
+            effective = lambda r: r.port if r.enabled else 0  # noqa: E731
+            return role, effective(before) != effective(role)
+
+        role, restart = self.change(mutate)
+        logger.info("Federation server role set by %s: %s", author,
+                    f"port {role.port}" if role.enabled else "off")
+        return role, restart
 
     def set_scope(self, group: str, body: dict, author: str) -> Federation:
         all_ = body.get("all", False)
@@ -562,9 +742,13 @@ def _handled(view):
     return wrapped
 
 
-def _federation_dict(federation: Federation, viewers: list[str] | None = None) -> dict:
+def _federation_dict(federation: Federation, viewers: list[str] | None = None,
+                     link_status: dict | None = None) -> dict:
     viewers = [v for v in viewers or [] if not v.startswith(TECH_PREFIX)]
     return {
+        "link": federation.link, "direction": federation.direction,
+        "partner_address": federation.partner_address,
+        "partner_server_name": federation.partner_server_name, "link_status": link_status,
         "id": federation.id, "group": federation.group, "partner": federation.partner,
         "partner_ca_fingerprint": _safe_fingerprint(federation.partner_ca_pem),
         "scope": _scope_dict(federation.scope), "incoming_group": federation.incoming_group,
@@ -577,8 +761,8 @@ def _federation_dict(federation: Federation, viewers: list[str] | None = None) -
 def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Callable[[], str | None],
                      default_server_name: Callable[[], str], daemon, status: Callable[[], dict | None],
                      on_identity_change: Callable[[State], None]) -> Blueprint:
-    """daemon: DaemonClient-like; status: supervisor status; on_identity_change: hub or our name
-    changed (the daemon reads those from its environment, so it must restart)."""
+    """daemon: DaemonClient-like; status: supervisor status; on_identity_change: hub, our name or
+    the server role port changed (the daemon reads those from its environment, so it must restart)."""
     blueprint = Blueprint("ots_federation", __name__, template_folder="templates")
     service = FederationService(root, adapter, default_server_name=default_server_name)
     blueprint.service = service  # for the plugin (start-up sync)
@@ -613,7 +797,8 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
 
     @route("/state")
     def state():
-        result: dict = {"server_name": None, "hub": None, "federations": [], "ca_fingerprint": None,
+        result: dict = {"server_name": None, "hub": None, "server_role": None, "federations": [],
+                        "ca_fingerprint": None,
                         "ca_error": None, "state_error": None, "daemon": status(),
                         "users": adapter.list_users(), "groups": adapter.list_groups(),
                         "missions": adapter.list_missions()}
@@ -627,7 +812,14 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
         if current.hub:
             result["hub"] = {"address": current.hub.address, "server_name": current.hub.server_name,
                              "ca_fingerprint": _safe_fingerprint(current.hub.ca_pem)}
-        result["federations"] = [_federation_dict(f, adapter.get_viewers(f.incoming_group))
+        result["server_role"] = {"enabled": current.server_role.enabled, "port": current.server_role.port}
+        links: dict = {}
+        if current.federations:
+            try:
+                links = daemon.status().get("links") or {}
+            except DaemonUnavailable:
+                links = {}
+        result["federations"] = [_federation_dict(f, adapter.get_viewers(f.incoming_group), links.get(f.group))
                                  for f in current.federations]
         try:
             result["ca_fingerprint"] = fingerprint(service.ca_pem())
@@ -668,6 +860,27 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
         federation = service.set_incoming(group, body(), author())
         return jsonify({"federation": _federation_dict(federation, adapter.get_viewers(federation.incoming_group))})
 
+    @route("/federations/<group>/link", methods=("PUT",))
+    def link(group: str):
+        federation = service.set_link(group, body(), author())
+        return jsonify({"federation": _federation_dict(federation, adapter.get_viewers(federation.incoming_group))})
+
+    @route("/server-role", methods=("PUT",))
+    def server_role():
+        role, restart = service.set_server_role(body(), author())
+        if restart:
+            on_identity_change(service.load())
+        return jsonify({"server_role": {"enabled": role.enabled, "port": role.port}})
+
+    @route("/connection")
+    def connection():
+        """What the partner's administrator needs to point their server at ours."""
+        current = service.load()
+        ca = service.ca_pem()
+        return jsonify({"server_name": current.server_name, "port": current.server_role.port,
+                        "enabled": current.server_role.enabled, "ca_pem": ca.decode("ascii"),
+                        "ca_fingerprint": fingerprint(ca)})
+
     @route("/federations/<group>", methods=("DELETE",))
     def delete(group: str):
         service.delete(group, author())
@@ -687,7 +900,13 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
 
     @route("/probe", methods=("POST",))
     def probe():
-        return jsonify(daemon.probe())
+        data = request.get_json(silent=True)
+        group = data.get("group") if isinstance(data, dict) else None
+        if group is None:
+            return jsonify(daemon.probe())
+        if not isinstance(group, str) or not GROUP_PATTERN.fullmatch(group):
+            raise Rejected(422, "bad_group")
+        return jsonify(daemon.probe(group))
 
     @route("/backup")
     def backup():

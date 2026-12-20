@@ -13,7 +13,7 @@ from flask import Flask, abort, request
 
 from ots_federation.pki import ensure_federation_ca
 from ots_federation.state import Federation, HubSettings, ServerRole, State, StateStore
-from ots_federation.web import BASE, FederationService, create_blueprint
+from ots_federation.web import BASE, DaemonUnavailable, FederationService, create_blueprint
 
 
 
@@ -63,9 +63,14 @@ class FakeAdapter:
 class FakeDaemon:
     def __init__(self):
         self.probed = 0
+        self.probed_groups = []
+        self.links = {}
+        self.down = False
 
     def status(self):
-        return {"hub": {"connected": True}}
+        if self.down:
+            raise DaemonUnavailable()
+        return {"hub": {"connected": True}, "links": dict(self.links)}
 
     def counters(self):
         return {"hubConnected": True, "groups": {}}
@@ -73,8 +78,9 @@ class FakeDaemon:
     def drops(self, limit):
         return {"drops": [], "limit": limit}
 
-    def probe(self):
+    def probe(self, group=None):
         self.probed += 1
+        self.probed_groups.append(group)
         return {"ok": True, "ms": 12}
 
 
@@ -100,12 +106,14 @@ def env(tmp_path):
 
     app = Flask(__name__)
     app.config.update(SECRET_KEY="test", TESTING=True)
+    daemon = FakeDaemon()
     app.register_blueprint(create_blueprint(
         root=root, adapter=adapter, admin_guard=admin_guard,
         current_username=lambda: "admin1", default_server_name=lambda: "ots.example",
-        daemon=FakeDaemon(), status=lambda: {"mode": "subprocess", "running": True},
+        daemon=daemon, status=lambda: {"mode": "subprocess", "running": True},
         on_identity_change=identity_changes.append))
-    return {"app": app, "root": root, "adapter": adapter, "identity_changes": identity_changes}
+    return {"app": app, "root": root, "adapter": adapter, "identity_changes": identity_changes,
+            "daemon": daemon}
 
 
 class Client:
@@ -519,3 +527,316 @@ def test_identity_renewal_window(tmp_path, days_before_expiry, reissued):
     if reissued:
         for name in ("tls.crt", "server.crt"):
             assert after[name].endswith(ca_before)
+
+
+# -- stage 2: direct federations and the server role -----------------------------------
+
+from markupsafe import escape  # noqa: E402
+from ots_federation.i18n import MESSAGES  # noqa: E402
+from ots_federation.pki import issue_hub_identity  # noqa: E402
+
+
+def _ca(tmp_path, name):
+    return ensure_federation_ca(tmp_path / name, has_federations=False)
+
+
+@pytest.fixture
+def bundle(tmp_path):
+    """Root plus a second CA certificate: a pasted chain of two CA certificates."""
+    return _ca(tmp_path, "root")[0].decode() + _ca(tmp_path, "inter")[0].decode()
+
+
+def _direct(client, ca, direction="outbound", **extra):
+    body = {"partner": "Unit Bravo", "partner_ca_pem": ca, "link": "direct", "direction": direction}
+    if direction == "outbound":
+        body["partner_address"] = "ots-b.example:9001"
+    body.update(extra)
+    return client.send("POST", "/federations", body)
+
+
+def _daemon_entries(env):
+    return json.loads((env["root"] / "daemon" / "federations.json").read_text())["federations"]
+
+
+def _assert_error(response, status, code):
+    assert response.status_code == status, response.get_json()
+    assert response.get_json()["error"] == code, response.get_json()
+
+
+def test_create_direct_outbound(client_admin, env, bundle):
+    response = _direct(client_admin, bundle, partner_server_name="ots-b.example", partner_groups=["their_ops"])
+    assert response.status_code == 201, response.get_json()
+    fed = response.get_json()["federation"]
+    assert fed["link"] == "direct" and fed["direction"] == "outbound"
+    assert fed["partner_address"] == "ots-b.example:9001"
+    assert fed["partner_server_name"] == "ots-b.example"
+    assert fed["partner_groups"] == ["their_ops"]
+    assert fed["scope"] == {"all": False, "groups": [], "missions": []}
+    entry = _daemon_entries(env)[0]
+    assert entry["link"] == "direct" and entry["direction"] == "outbound"
+    assert entry["partner_address"] == "ots-b.example:9001"
+    assert entry["partner_server_name"] == "ots-b.example"
+    pinned = (env["root"] / "daemon" / "partners" / f"{fed['group']}.pem").read_text()
+    assert pinned.count("BEGIN CERTIFICATE") == 2
+    assert (env["root"] / "daemon" / "tls" / "tls.crt").exists()
+    assert not (env["root"] / "daemon" / "tls" / "server.crt").exists()
+
+
+def test_create_direct_inbound(client_admin, env, partner_ca):
+    assert client_admin.send("PUT", "/server-role", {"enabled": True, "port": 9001}).status_code == 200
+    response = _direct(client_admin, partner_ca, direction="inbound")
+    assert response.status_code == 201, response.get_json()
+    fed = response.get_json()["federation"]
+    assert fed["direction"] == "inbound" and fed["partner_address"] == ""
+    entry = _daemon_entries(env)[0]
+    assert entry["direction"] == "inbound" and "partner_address" not in entry
+    assert (env["root"] / "daemon" / "tls" / "server.crt").exists()
+    # An inbound federation names no partner address.
+    _assert_error(_direct(client_admin, partner_ca, direction="inbound", partner_address="x.example:1"),
+                  422, "bad_address")
+
+
+def test_hub_federation_unchanged(client_admin, env, partner_ca):
+    fed = _new_federation(client_admin, partner_ca)
+    assert fed["link"] == "hub" and fed["direction"] == "" and fed["partner_address"] == ""
+    assert _daemon_entries(env)[0]["link"] == "hub"
+    _assert_error(client_admin.send("POST", "/federations", {"partner": "x", "partner_ca_pem": partner_ca,
+                                                              "link": "satellite"}), 422, "bad_link")
+
+
+def test_bad_partner_ca(client_admin, env, tmp_path):
+    ca_pem, ca_key = _ca(tmp_path, "p")
+    leaf_chain, _ = issue_hub_identity(ca_pem, ca_key, "leaf.example")
+    for bad in (None, "", "nope", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+                leaf_chain.decode(), ca_pem.decode() + leaf_chain.decode()):
+        _assert_error(_direct(client_admin, bad), 422, "bad_partner_ca")
+    assert StateStore(env["root"]).load().federations == []
+
+
+def test_bad_direction(client_admin, env, partner_ca):
+    for direction in (None, "", "sideways"):
+        body = {"partner": "x", "partner_ca_pem": partner_ca, "link": "direct",
+                "partner_address": "h.example:9001"}
+        if direction is not None:
+            body["direction"] = direction
+        _assert_error(client_admin.send("POST", "/federations", body), 422, "bad_direction")
+    assert StateStore(env["root"]).load().federations == []
+
+
+def test_bad_address(client_admin, env, partner_ca):
+    for address in (None, "", "no-port", "h.example:0", "h.example:65536", "h.example:", "h_x.example:9001",
+                    ":9001", "h.example:9a"):
+        response = _direct(client_admin, partner_ca, partner_address=address)
+        _assert_error(response, 422, "bad_address")
+    assert StateStore(env["root"]).load().federations == []
+
+
+def test_bad_partner_server_name(client_admin, env, partner_ca):
+    _assert_error(_direct(client_admin, partner_ca, partner_server_name="bad name"), 422, "bad_partner_server_name")
+    assert StateStore(env["root"]).load().federations == []
+
+
+def test_ipv6_partner_address(client_admin, env, partner_ca, tmp_path):
+    for bad in ("2001:db8::1:9001", "[2001:db8::1]", "[2001:db8::1]9001", "[10.0.0.1]:9001", "[nope]:9001"):
+        _assert_error(_direct(client_admin, partner_ca, partner_address=bad), 422, "bad_address")
+    assert StateStore(env["root"]).load().federations == []
+    response = _direct(client_admin, partner_ca, partner_address="[2001:db8::1]:9001")
+    assert response.status_code == 201, response.get_json()
+    assert _daemon_entries(env)[0]["partner_address"] == "[2001:db8::1]:9001"
+    other = _ca(tmp_path, "v4")[0].decode()
+    assert _direct(client_admin, other, partner_address="192.0.2.7:9001").status_code == 201
+
+
+def test_partner_ca_taken(client_admin, env, bundle, partner_ca, tmp_path):
+    assert _direct(client_admin, bundle).status_code == 201
+    # Same first certificate, different rest of the bundle: the same partner CA.
+    first = bundle.split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----\n"
+    _assert_error(_direct(client_admin, first), 409, "partner_ca_taken")
+    assert len(StateStore(env["root"]).load().federations) == 1
+    # A hub federation with the same CA does not count.
+    hub_ca = _ca(tmp_path, "hubbed")[0].decode()
+    _new_federation(client_admin, hub_ca, incoming_group="hubbed")
+    assert _direct(client_admin, hub_ca, incoming_group="direct-two").status_code == 201
+
+
+def test_server_role_disabled(client_admin, env, partner_ca):
+    _assert_error(_direct(client_admin, partner_ca, direction="inbound"), 422, "server_role_disabled")
+    assert StateStore(env["root"]).load().federations == []
+
+
+def test_direct_federation_without_hub_ok(client_admin, env, partner_ca):
+    assert client_admin.get("/state").get_json()["hub"] is None
+    response = _direct(client_admin, partner_ca)
+    assert response.status_code == 201, response.get_json()
+    assert StateStore(env["root"]).load().hub is None
+    assert not (env["root"] / "daemon" / "tls" / "hub-ca.pem").exists()
+    assert (env["root"] / "daemon" / "tls" / "tls.crt").exists()
+
+
+def test_direct_outbound_needs_server_name(env_no_name, partner_ca):
+    client = Client(env_no_name, "administrator")
+    _assert_error(_direct(client, partner_ca), 422, "server_name_required")
+    _assert_error(client.send("PUT", "/server-role", {"enabled": True, "port": 9001}), 422, "server_name_required")
+
+
+def test_update_link_fields(client_admin, env, partner_ca, bundle, tmp_path):
+    fed = _direct(client_admin, partner_ca).get_json()["federation"]
+    group = fed["group"]
+    response = client_admin.send("PUT", f"/federations/{group}/link", {
+        "partner_address": "[2001:db8::2]:9443", "partner_server_name": "new.example",
+        "partner_ca_pem": bundle, "partner_groups": ["ops"]})
+    assert response.status_code == 200, response.get_json()
+    updated = response.get_json()["federation"]
+    assert updated["partner_address"] == "[2001:db8::2]:9443"
+    assert updated["partner_server_name"] == "new.example" and updated["partner_groups"] == ["ops"]
+    entry = _daemon_entries(env)[0]
+    assert entry["partner_address"] == "[2001:db8::2]:9443" and entry["partner_server_name"] == "new.example"
+    assert (env["root"] / "daemon" / "partners" / f"{group}.pem").read_text().count("BEGIN CERTIFICATE") == 2
+    # An empty CA keeps the pinned one; an empty server name clears it.
+    response = client_admin.send("PUT", f"/federations/{group}/link",
+                                 {"partner_ca_pem": "", "partner_server_name": ""})
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["federation"]["partner_server_name"] == ""
+    assert (env["root"] / "daemon" / "partners" / f"{group}.pem").read_text().count("BEGIN CERTIFICATE") == 2
+    # Same validations as on creation, nothing saved on error.
+    for body, code in (({"partner_address": "no-port"}, "bad_address"),
+                       ({"partner_ca_pem": "nope"}, "bad_partner_ca"),
+                       ({"partner_server_name": "bad name"}, "bad_partner_server_name"),
+                       ({"partner_groups": ["FED-AAAA"]}, "bad_partner_groups")):
+        _assert_error(client_admin.send("PUT", f"/federations/{group}/link", body), 422, code)
+    assert StateStore(env["root"]).load().federations[0].partner_address == "[2001:db8::2]:9443"
+    other = _direct(client_admin, _ca(tmp_path, "other")[0].decode(), incoming_group="other").get_json()["federation"]
+    _assert_error(client_admin.send("PUT", f"/federations/{other['group']}/link", {"partner_ca_pem": bundle}),
+                  409, "partner_ca_taken")
+    # Re-pinning its own CA is not a conflict.
+    assert client_admin.send("PUT", f"/federations/{group}/link", {"partner_ca_pem": bundle}).status_code == 200
+    hub_fed = _new_federation(client_admin, partner_ca, incoming_group="hubbed")
+    _assert_error(client_admin.send("PUT", f"/federations/{hub_fed['group']}/link",
+                                    {"partner_address": "h.example:1"}), 422, "not_direct")
+    assert client_admin.send("PUT", "/federations/FED-ZZZZ/link", {}).status_code == 404
+
+
+def test_server_role_toggle(client_admin, env, partner_ca):
+    tls = env["root"] / "daemon" / "tls"
+    changes = env["identity_changes"]
+    response = client_admin.send("PUT", "/server-role", {"enabled": True, "port": 9443})
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["server_role"] == {"enabled": True, "port": 9443}
+    assert (tls / "server.crt").exists() and len(changes) == 1
+    # Unchanged role: no daemon restart.
+    assert client_admin.send("PUT", "/server-role", {"enabled": True, "port": 9443}).status_code == 200
+    assert len(changes) == 1
+    # The port reaches the daemon through its environment: restart.
+    assert client_admin.send("PUT", "/server-role", {"enabled": True, "port": 9001}).status_code == 200
+    assert len(changes) == 2
+    assert client_admin.get("/state").get_json()["server_role"] == {"enabled": True, "port": 9001}
+    for port in (0, 65536, "9001", True, None):
+        _assert_error(client_admin.send("PUT", "/server-role", {"enabled": True, "port": port}), 422, "bad_port")
+    _assert_error(client_admin.send("PUT", "/server-role", {"enabled": "yes", "port": 9001}), 422, "bad_server_role")
+    fed = _direct(client_admin, partner_ca, direction="inbound").get_json()["federation"]
+    _assert_error(client_admin.send("PUT", "/server-role", {"enabled": False, "port": 9001}),
+                  409, "inbound_federations_exist")
+    assert StateStore(env["root"]).load().server_role.enabled is True
+    assert client_admin.send("DELETE", f"/federations/{fed['group']}").status_code == 200
+    assert client_admin.send("PUT", "/server-role", {"enabled": False, "port": 9001}).status_code == 200
+    assert not (tls / "server.crt").exists() and len(changes) == 3
+
+
+def test_connection_details(client_admin, env):
+    client_admin.send("PUT", "/server-role", {"enabled": True, "port": 9443})
+    details = client_admin.get("/connection").get_json()
+    ca = (env["root"] / "ca" / "ca.pem").read_text()
+    assert details == {"server_name": "ots.example", "port": 9443, "enabled": True, "ca_pem": ca,
+                       "ca_fingerprint": details["ca_fingerprint"]}
+    assert len(details["ca_fingerprint"].split()) == 16
+    assert "PRIVATE" not in details["ca_pem"]
+
+
+def test_state_includes_link_status(client_admin, env, partner_ca):
+    fed = _direct(client_admin, partner_ca).get_json()["federation"]
+    env["daemon"].links = {fed["group"]: {"kind": "direct-outbound", "connected": False,
+                                          "last_error": "handshake failed"}}
+    state = client_admin.get("/state").get_json()
+    entry = state["federations"][0]
+    assert entry["link"] == "direct" and entry["direction"] == "outbound"
+    assert entry["partner_address"] == "ots-b.example:9001"
+    assert entry["link_status"] == {"kind": "direct-outbound", "connected": False, "last_error": "handshake failed"}
+    assert state["server_role"] == {"enabled": False, "port": 9001}
+    env["daemon"].down = True
+    assert client_admin.get("/state").get_json()["federations"][0]["link_status"] is None
+
+
+def test_probe_forwards_group(client_admin, env, partner_ca):
+    fed = _direct(client_admin, partner_ca).get_json()["federation"]
+    assert client_admin.send("POST", "/probe", {"group": fed["group"]}).get_json()["ok"] is True
+    assert client_admin.send("POST", "/probe").status_code == 200
+    assert env["daemon"].probed_groups == [fed["group"], None]
+    _assert_error(client_admin.send("POST", "/probe", {"group": "nope"}), 422, "bad_group")
+
+
+def test_daemon_client_probe_group_in_query():
+    from ots_federation.web import DaemonClient
+    seen = []
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def opener(req, timeout):
+        seen.append(req.full_url)
+        return Response(b'{"ok": true}')
+
+    client = DaemonClient("http://127.0.0.1:1", "http://127.0.0.1:2/metrics", opener=opener)
+    client.probe()
+    client.probe("FED-AB12")
+    assert seen == ["http://127.0.0.1:1/probe", "http://127.0.0.1:1/probe?group=FED-AB12"]
+
+
+ADDRESS_CASES = [
+    "h.example:9001", "h:1", "h:65535", "192.0.2.1:9001", "[2001:db8::1]:9001", "[::1]:1",
+    "h.example", "h.example:0", "h.example:65536", "h.example:", ":9001", "h_x:9001", "-h:9001",
+    "h-.example:9001", "2001:db8::1:9001", "[2001:db8::1]", "[2001:db8::1]9001", "[10.0.0.1]:9001",
+    "[nope]:9001", "h.example:9a", "h.example:٣", "h.example: 9001", "a" * 64 + ":1", "", "[]:1",
+]
+
+
+def test_parse_address_matches_daemon():
+    from ots_federation_daemon.federations import InvalidFederations
+    from ots_federation_daemon.federations import parse_address as daemon_parse
+    from ots_federation.web import parse_address as plugin_parse
+    from ots_federation.web import Rejected
+    for case in ADDRESS_CASES:
+        try:
+            expected = daemon_parse(case)
+        except InvalidFederations:
+            expected = None
+        try:
+            got = plugin_parse(case)
+        except Rejected as error:
+            assert error.code == "bad_address"
+            got = None
+        assert got == expected, case
+
+
+NEW_KEYS = (
+    "bad_link", "bad_direction", "bad_address", "bad_partner_server_name", "partner_ca_taken",
+    "server_role_disabled", "bad_port", "bad_server_role", "inbound_federations_exist", "not_direct",
+    "link_kind", "link_direct", "link_hub", "who_connects", "direction_outbound", "direction_inbound",
+    "partner_address", "partner_server_name", "partner_ca_hint", "server_role", "server_role_enable",
+    "server_port", "partner_details", "partner_details_hint", "link_connected", "link_disconnected",
+    "link_last_error", "probe_partner", "inbound_needs_role", "save_link",
+)
+
+
+def test_new_texts_have_both_languages(client_admin):
+    assert set(MESSAGES["en"]) == set(MESSAGES["pl"])
+    for key in NEW_KEYS:
+        assert MESSAGES["en"].get(key) and MESSAGES["pl"].get(key), key
+        assert MESSAGES["en"][key] != MESSAGES["pl"][key] or key in ("server_port",), key
+    english = client_admin.get("/ui", **{"Accept-Language": "en"}).get_data(as_text=True)
+    polish = client_admin.get("/ui", **{"Accept-Language": "pl"}).get_data(as_text=True)
+    for key in ("link_direct", "who_connects", "server_role", "partner_details", "partner_ca_hint"):
+        assert str(escape(MESSAGES["en"][key])) in english and str(escape(MESSAGES["pl"][key])) in polish, key

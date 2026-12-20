@@ -26,7 +26,7 @@
   button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
   button.danger { color:var(--bad); border-color:var(--bad); }
   button:disabled { opacity:.5; cursor:not-allowed; }
-  input[type=text], textarea { font:inherit; width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+  input[type=text], input[type=number], textarea { font:inherit; width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
   textarea { font-family:ui-monospace, monospace; font-size:12px; min-height:110px; }
   label { display:block; margin:8px 0 2px; font-weight:600; }
   .check { font-weight:normal; display:flex; gap:6px; align-items:center; margin:3px 0; }
@@ -58,11 +58,33 @@
 
 <section id="tab-new" class="hidden">
   <form id="new-form">
+    <label>{{ t.link_kind }}</label>
+    <label class="check"><input type="radio" name="n-link" value="direct" checked> {{ t.link_direct }}</label>
+    <label class="check"><input type="radio" name="n-link" value="hub"> {{ t.link_hub }}</label>
+    <div id="n-direct">
+      <label>{{ t.who_connects }}</label>
+      <label class="check"><input type="radio" name="n-direction" value="outbound" checked> {{ t.direction_outbound }}</label>
+      <label class="check"><input type="radio" name="n-direction" value="inbound"> {{ t.direction_inbound }}</label>
+      <div id="n-outbound">
+        <label for="n-address">{{ t.partner_address }}</label>
+        <input type="text" id="n-address" maxlength="300" placeholder="partner.example:9001">
+        <label for="n-tls-name">{{ t.partner_server_name }}</label>
+        <input type="text" id="n-tls-name" maxlength="253">
+      </div>
+      <div id="n-inbound" class="hidden">
+        <div id="n-role-off" class="note hidden">{{ t.inbound_needs_role }}</div>
+        <div class="muted">{{ t.partner_details_hint }}</div>
+      </div>
+    </div>
     <label for="n-partner">{{ t.partner_name }}</label>
     <input type="text" id="n-partner" maxlength="64" required>
     <label for="n-ca">{{ t.partner_ca }}</label>
+    <div class="muted" id="n-ca-hint">{{ t.partner_ca_hint }}</div>
     <textarea id="n-ca" placeholder="-----BEGIN CERTIFICATE-----" required></textarea>
     <div class="row muted">{{ t.file }} <input type="file" id="n-ca-file" accept=".pem,.crt,.cer"></div>
+    <label for="n-partner-groups">{{ t.partner_groups }}</label>
+    <input type="text" id="n-partner-groups">
+    <div class="muted">{{ t.partner_groups_hint }}</div>
     <label for="n-group">{{ t.join_group }}</label>
     <input type="text" id="n-group" maxlength="8" placeholder="FED-XXXX">
     <label for="n-incoming">{{ t.incoming_group }}</label>
@@ -87,6 +109,21 @@
       <a href="{{ base }}/backup"><button type="button">{{ t.download_backup }}</button></a>
     </div>
     <div class="muted">{{ t.backup_hint }}</div>
+  </div>
+  <div class="card">
+    <h3>{{ t.server_role }}</h3>
+    <label class="check"><input type="checkbox" id="r-enabled"> {{ t.server_role_enable }}</label>
+    <label for="r-port">{{ t.server_port }}</label>
+    <div class="row"><input type="number" id="r-port" min="1" max="65535" style="width:120px"><button id="r-save" class="primary">{{ t.save }}</button></div>
+    <div class="muted">{{ t.restart_note }}</div>
+    <h3>{{ t.partner_details }}</h3>
+    <div class="muted">{{ t.partner_details_hint }}</div>
+    <table>
+      <tr><th>{{ t.our_address }}</th><td><code id="r-address">–</code></td></tr>
+      <tr><th>{{ t.server_port }}</th><td><code id="r-port-shown">–</code></td></tr>
+      <tr><th>{{ t.fingerprint }}</th><td><code id="r-fp">–</code></td></tr>
+    </table>
+    <div style="margin-top:8px"><a href="{{ base }}/export-ca"><button type="button">{{ t.download_ca }}</button></a></div>
   </div>
   <div class="card">
     <h3>{{ t.hub }}</h3>
@@ -178,7 +215,7 @@
   function readFile(input, target) {
     input.addEventListener("change", function (ev) {
       var file = ev.target.files[0];
-      if (file && file.size < 16384) file.text().then(function (t) { target.value = t.trim(); });
+      if (file && file.size < 65536) file.text().then(function (t) { target.value = t.trim(); });
     });
   }
 
@@ -226,13 +263,56 @@
     return warn;
   }
 
+  function linkState(f) {
+    var ls = f.link_status;
+    if (!ls) return el("span", {class: "pill muted", text: "–"});
+    return el("span", {class: "pill " + (ls.connected ? "ok" : "bad"), text: ls.connected ? T.link_connected : T.link_disconnected});
+  }
+
+  function linkEditor(f) {
+    var box = el("div", {}, [el("h3", {text: T.link_kind})]);
+    var address = null, tlsName = null;
+    if (f.direction === "outbound") {
+      box.appendChild(el("label", {text: T.partner_address}));
+      address = el("input", {type: "text", value: f.partner_address, maxlength: "300"}); box.appendChild(address);
+      box.appendChild(el("label", {text: T.partner_server_name}));
+      tlsName = el("input", {type: "text", value: f.partner_server_name || "", maxlength: "253"}); box.appendChild(tlsName);
+    }
+    box.appendChild(el("label", {text: T.partner_ca}));
+    box.appendChild(el("div", {class: "muted", text: T.partner_ca_hint + " " + T.partner_ca_keep}));
+    var ca = el("textarea", {placeholder: "-----BEGIN CERTIFICATE-----"}); box.appendChild(ca);
+    var save = el("button", {class: "primary", text: T.save_link});
+    save.addEventListener("click", function () {
+      var body = {partner_ca_pem: ca.value.trim()};
+      if (address) { body.partner_address = address.value.trim(); body.partner_server_name = tlsName.value.trim(); }
+      save.disabled = true;
+      request("PUT", "/federations/" + f.group + "/link", body)
+        .then(function () { notice(T.saved, "note"); refresh(); })
+        .catch(function (e) { notice(e.message, "error"); save.disabled = false; });
+    });
+    var row = el("div", {class: "row", style: "margin-top:6px"}, [save]);
+    if (f.direction === "outbound") {
+      var probe = el("button", {text: T.probe_partner}), out = el("span");
+      probe.addEventListener("click", function () { runProbe({group: f.group}, probe, out, "probe_partner_ok"); });
+      row.appendChild(probe); row.appendChild(out);
+    }
+    box.appendChild(row);
+    return box;
+  }
+
   function renderFederation(s, f) {
     var card = el("div", {class: "card"});
     card.appendChild(el("div", {class: "row"}, [el("b", {text: f.partner}), el("code", {text: f.group}),
       el("span", {class: "muted", text: T.created + " " + fmtTime(f.created_at) + " (" + f.created_by + ")"})]));
     var info = el("table");
+    var kind = f.link === "direct" ? T.link_direct + " – " + (f.direction === "inbound" ? T.direction_inbound : T.direction_outbound) : T.link_hub;
+    info.appendChild(el("tr", {}, [el("th", {text: T.link_kind}), el("td", {}, [linkState(f), " " + kind])]));
+    if (f.partner_address) info.appendChild(el("tr", {}, [el("th", {text: T.partner_address}), el("td", {}, [el("code", {text: f.partner_address})])]));
     info.appendChild(el("tr", {}, [el("th", {text: T.partner_fp}), el("td", {}, [el("code", {text: f.partner_ca_fingerprint || "–"})])]));
+    var ls = f.link_status || {};
+    if (ls.last_error) info.appendChild(el("tr", {}, [el("th", {text: T.link_last_error}), el("td", {class: "bad", text: ls.last_error})]));
     card.appendChild(info);
+    if (f.link === "direct") card.appendChild(linkEditor(f));
 
     // what we send
     card.appendChild(el("h3", {text: T.scope}));
@@ -320,6 +400,10 @@
     $("s-name").value = s.server_name || "";
     $("s-ca-fp").textContent = s.ca_fingerprint || "–";
     $("h-save").disabled = !s.server_name;
+    var role = s.server_role || {enabled: false, port: 9001};
+    $("r-enabled").checked = role.enabled; $("r-port").value = role.port;
+    $("n-role-off").classList.toggle("hidden", role.enabled);
+    loadConnection();
     if (s.hub) {
       $("h-address").value = s.hub.address; $("h-name").value = s.hub.server_name;
       $("h-fp").textContent = T.fingerprint + ": " + (s.hub.ca_fingerprint || "–");
@@ -333,10 +417,30 @@
 
   // --- new federation -------------------------------------------------------------
   readFile($("n-ca-file"), $("n-ca"));
+  function radio(name) { return document.querySelector('input[name="' + name + '"]:checked').value; }
+  function updateNewForm() {
+    var direct = radio("n-link") === "direct", inbound = radio("n-direction") === "inbound";
+    $("n-direct").classList.toggle("hidden", !direct);
+    $("n-ca-hint").classList.toggle("hidden", !direct);
+    $("n-outbound").classList.toggle("hidden", inbound);
+    $("n-inbound").classList.toggle("hidden", !inbound);
+  }
+  document.querySelectorAll('input[name="n-link"], input[name="n-direction"]').forEach(function (x) {
+    x.addEventListener("change", updateNewForm);
+  });
+  $("new-form").addEventListener("reset", function () { setTimeout(updateNewForm, 0); });
   $("new-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     var body = {partner: $("n-partner").value.trim(), partner_ca_pem: $("n-ca").value.trim(),
-                viewers: checked($("n-viewers"))};
+                viewers: checked($("n-viewers")), link: radio("n-link"),
+                partner_groups: $("n-partner-groups").value.split(",").map(function (x) { return x.trim(); }).filter(Boolean)};
+    if (body.link === "direct") {
+      body.direction = radio("n-direction");
+      if (body.direction === "outbound") {
+        body.partner_address = $("n-address").value.trim();
+        if ($("n-tls-name").value.trim()) body.partner_server_name = $("n-tls-name").value.trim();
+      }
+    }
     if ($("n-group").value.trim()) body.group = $("n-group").value.trim().toUpperCase();
     if ($("n-incoming").value.trim()) body.incoming_group = $("n-incoming").value.trim();
     var btn = $("n-submit"); btn.disabled = true;
@@ -360,6 +464,19 @@
       .then(function () { $("h-ca").value = ""; notice(T.saved, "note"); refresh(); })
       .catch(function (e) { notice(e.message, "error"); });
   });
+
+  $("r-save").addEventListener("click", function () {
+    request("PUT", "/server-role", {enabled: $("r-enabled").checked, port: parseInt($("r-port").value, 10)})
+      .then(function () { notice(T.saved, "note"); refresh(); })
+      .catch(function (e) { notice(e.message, "error"); });
+  });
+  function loadConnection() {
+    request("GET", "/connection").then(function (c) {
+      $("r-address").textContent = c.server_name || "–";
+      $("r-port-shown").textContent = c.enabled ? String(c.port) : "–";
+      $("r-fp").textContent = c.ca_fingerprint || "–";
+    }).catch(function () {});
+  }
 
   // --- diagnostics ------------------------------------------------------------------
   function table(head, rows) {
@@ -393,15 +510,15 @@
     }).catch(function (e) { clear($("d-drops")).appendChild(el("span", {class: "muted", text: e.message})); });
   }
   $("d-refresh").addEventListener("click", function () { refresh().then(loadDiag); });
-  $("d-probe").addEventListener("click", function () {
-    var out = clear($("d-probe-result")), btn = $("d-probe");
-    btn.disabled = true; out.appendChild(el("span", {class: "muted", text: T.probing}));
-    request("POST", "/probe").then(function (r) {
-      clear(out).appendChild(r.ok ? el("span", {class: "ok", text: fmt("probe_ok", {ms: Math.round(r.ms)})})
+  function runProbe(body, btn, out, okKey) {
+    clear(out); btn.disabled = true; out.appendChild(el("span", {class: "muted", text: T.probing}));
+    request("POST", "/probe", body).then(function (r) {
+      clear(out).appendChild(r.ok ? el("span", {class: "ok", text: fmt(okKey, {ms: Math.round(r.ms)})})
                                   : el("span", {class: "bad", text: fmt("probe_failed", {error: r.error || "?"})}));
     }).catch(function (e) { clear(out).appendChild(el("span", {class: "bad", text: e.message})); })
       .then(function () { btn.disabled = false; });
-  });
+  }
+  $("d-probe").addEventListener("click", function () { runProbe(undefined, $("d-probe"), $("d-probe-result"), "probe_ok"); });
 
   refresh();
   // Periodic refresh only updates the summary, so unsaved edits in the cards stay.
