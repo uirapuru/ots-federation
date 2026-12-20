@@ -49,8 +49,8 @@ Not yet:
 - The hub CA, address and TLS name, entered on the plugin screen after our server name.
 
 Trust: the plugin stores the partner CA you paste (`partner_ca_pem`) and shows its fingerprint.
-On a hub link, the hub decides which servers may talk to each other and the daemon does not check
-the hub CA against a partner. On a direct link the daemon accepts only a partner whose certificate
+On a hub link, the hub decides which servers may talk to each other; the daemon does not check
+the partner CA then. On a direct link the daemon accepts only a partner whose certificate
 chains to the pasted CA bundle; the host name in the partner certificate is not a basis of trust.
 
 Do not enable the built-in OTS federation on the same server at the same time. Running both is not

@@ -92,7 +92,10 @@ Połączenie bezpośrednie łączy nasz serwer z serwerem partnera bez huba. Są
 
 Rolę serwera włączasz na ekranie wtyczki, w zakładce „Serwer i hub”, polem „Przyjmuj połączenia od partnerów”. Wtyczka zakłada wtedy certyfikat serwera
 (`server.crt`, `server.key`) z nazwą serwera w SAN i zapisuje port. Demon startuje serwer gRPC
-tylko wtedy, gdy oba pliki istnieją. Wyłączenie roli usuwa oba pliki, a demon zamyka serwer.
+tylko wtedy, gdy oba pliki istnieją. Wyłączenie roli usuwa oba pliki. W trybie `subprocess` wtyczka
+uruchamia wtedy demona ponownie i serwer się zamyka. W trybie `external` serwer dalej słucha na porcie,
+ale odrzuca każde połączenie, bo nie ma już żadnego partnera. Port zamknie się dopiero po restarcie
+kontenera demona.
 
 ### Port roli serwera
 

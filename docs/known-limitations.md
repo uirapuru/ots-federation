@@ -50,8 +50,8 @@ Na ten czas składają się:
 
 ## Połączone urządzenia widzą nową federację dopiero po ponownym połączeniu
 
-Po dodaniu federacji albo widza urządzenia ATAK, które są już połączone z OTS, widzą dane
-partnera dopiero po ponownym połączeniu. OTS 1.8.3 przypisuje urządzeniu grupy raz, przy jego
+Gdy dodasz federację albo widza, urządzenia ATAK już połączone z OTS zobaczą dane partnera
+dopiero po ponownym połączeniu. OTS 1.8.3 przypisuje urządzeniu grupy raz, przy jego
 pierwszym zdarzeniu po połączeniu. Wtyczka nie wymusza ponownego połączenia urządzeń.
 Ekran wtyczki pokazuje tę informację przy liście widzów.
 
@@ -111,8 +111,8 @@ restarcie (kilka sekund) OTS łączy się sam. Po stronie TAK Servera nie ma teg
 ### Nowa federacja przychodząca działa po najwyżej 5 s
 
 Nasz demon czyta swoją konfigurację co 5 s. Nową federację przychodzącą przyjmuje więc po
-najwyżej 5 s od jej założenia na ekranie wtyczki. Wcześniejsze połączenie partnera kończy się
-błędem TLS.
+najwyżej 5 s od jej założenia na ekranie wtyczki. Jeśli partner połączy się wcześniej, dostanie
+błąd TLS.
 
 OTS 1.8.3 nie ponawia nieudanego pierwszego połączenia: proces `fed_daemon` się kończy.
 Próba z 20 XII 2026 (`tests/e2e/run_direct.sh`) pokazała w dzienniku demona
@@ -154,3 +154,16 @@ Połączenia wracają same po czasie ponowienia.
 
 Gdy partner podpisuje certyfikaty pośrednim CA, w polu CA wklej pakiet: certyfikat główny
 i wszystkie pośrednie. Samo główne CA nie wystarcza do rozpoznania partnera.
+
+### Jedno wspólne CA to jedna federacja bezpośrednia
+
+Demon rozpoznaje partnera, który łączy się do naszego serwera, po pakiecie CA. Dwa pakiety
+z choćby jednym wspólnym certyfikatem (na przykład tym samym głównym CA) nie mogą należeć do dwóch
+federacji bezpośrednich, bo demon nie wiedziałby, do której przypisać połączenie. Wtyczka odrzuca
+wtedy drugi pakiet z kodem `partner_ca_taken`. Dwóch partnerów pod wspólnym CA połączysz
+bezpośrednio tylko z jednym z nich, drugiego połącz przez hub.
+
+### Misje założone, gdy partner nie mógł ich przyjąć
+
+Misja założona wtedy, gdy partner nie może przyjąć ROL (na przykład łącze jest rozłączone),
+nie trafia do niego po ponownym połączeniu. Demon wyśle ją dopiero po swoim restarcie.
