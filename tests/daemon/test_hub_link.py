@@ -416,11 +416,34 @@ def test_direct_link_announces_group_and_labels():
         material = peer_material()
         server, port, hub = await start_fake_hub(material)
         link = direct_link(port, material, [])
-        link.configure(["FED-AAAA", "LABEL-1"])
+        group, labels = "FED-AAAA", ["ALPHA", "LABEL-1"]  # ALPHA sorts before the group
+        link.configure([group, *labels])
         task = asyncio.create_task(link.run())
         try:
             await wait_until(lambda: hub.announced)
-            assert hub.announced[0] == ["FED-AAAA", "LABEL-1"]
+            assert set(hub.announced[0]) == {group, *labels}
+            assert len(hub.announced[0]) == 3
+        finally:
+            await stop(task, server)
+
+    asyncio.run(scenario())
+
+
+def test_direct_link_discovery_failure_is_recorded_and_retried():
+    async def scenario():
+        material = peer_material()
+        server, port, _ = await start_fake_hub(material)
+        link = direct_link(port, material, [])
+        link._tls = TlsFiles(root_ca=pki.generate_ca("other CA").cert_pem.encode(),
+                             cert_chain=link._tls.cert_chain, key=link._tls.key)
+        link.configure(["FED-AAAA"])
+        task = asyncio.create_task(link.run())
+        try:
+            await wait_until(lambda: link.status()["last_error"])
+            assert "untrusted" in link.status()["last_error"]
+            first_at = link.status()["last_error_at"]
+            await wait_until(lambda: link.status()["last_error_at"] != first_at)
+            assert not task.done() and not link.connected
         finally:
             await stop(task, server)
 

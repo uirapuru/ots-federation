@@ -43,3 +43,44 @@ def test_discover_rejects_untrusted_chain():
     other = pki.generate_ca("some other CA")
     with pytest.raises(PeerNameError, match="untrusted"):
         run(material, root_ca=other.cert_pem)
+
+
+def test_discover_falls_back_to_ip_san():
+    ca = pki.generate_ca("ip-only CA")
+    base = hub_material()
+    server = pki.issue_cert(ca, "ignored-cn", server=True, ip_addresses=["127.0.0.1"])
+    material = type(base)(ca, server, base.client_ca, base.client)
+    assert run(material) == "127.0.0.1"
+
+
+def test_discover_unreachable_raises_peer_name_error():
+    material = peer_material()
+
+    async def scenario():
+        server, port, _ = await start_fake_hub(material)
+        await server.stop(0)
+        return await discover(port, material)
+
+    with pytest.raises(PeerNameError, match="cannot reach"):
+        asyncio.run(scenario())
+
+
+def test_discover_timeout_raises_peer_name_error():
+    material = peer_material()
+
+    async def scenario():
+        async def silent(reader, writer):
+            await asyncio.sleep(30)
+
+        srv = await asyncio.start_server(silent, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            return await discover_server_name(
+                "127.0.0.1", port, material.hub_ca.cert_pem.encode(),
+                (material.client.cert_pem + material.client_ca.cert_pem).encode(),
+                material.client.key_pem.encode(), timeout=0.5)
+        finally:
+            srv.close()
+
+    with pytest.raises(PeerNameError, match="cannot reach"):
+        asyncio.run(scenario())

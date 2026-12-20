@@ -77,6 +77,7 @@ def issue_cert(
     *,
     server: bool,
     dns_names: Sequence[str] = (),
+    ip_addresses: Sequence[str] = (),
     days: int = 730,
 ) -> KeyPair:
     ca_cert = x509.load_pem_x509_certificate(ca.cert_pem.encode())
@@ -100,9 +101,12 @@ def issue_cert(
             critical=False,
         )
     )
-    if dns_names:
+    if dns_names or ip_addresses:
+        import ipaddress
         builder = builder.add_extension(
-            x509.SubjectAlternativeName([x509.DNSName(n) for n in dns_names]), critical=False
+            x509.SubjectAlternativeName([x509.DNSName(n) for n in dns_names]
+                                        + [x509.IPAddress(ipaddress.ip_address(a)) for a in ip_addresses]),
+            critical=False
         )
     cert = builder.sign(ca_key, hashes.SHA256())
     return KeyPair(cert.public_bytes(serialization.Encoding.PEM).decode(), _key_pem(key))
