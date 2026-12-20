@@ -472,3 +472,24 @@ def test_direct_link_discovery_failure_is_recorded_and_retried():
             await stop(task, server)
 
     asyncio.run(scenario())
+
+
+def test_error_log_names_partner_for_direct_link(caplog):
+    from tests.daemon.fake_ots import free_port
+
+    async def scenario():
+        link = direct_link(free_port(), hub_material(), [], server_name=HUB_NAME)
+        link.configure(["FED-AAAA"])
+        task = asyncio.create_task(link.run())
+        try:
+            await wait_until(lambda: any("127.0.0.1" in r.getMessage() for r in caplog.records
+                                         if r.levelname == "WARNING"))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with caplog.at_level("WARNING", logger="ots_federation_daemon.hub_link"):
+        asyncio.run(scenario())
+    lines = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert lines and all(line.startswith("Connection to partner 127.0.0.1:") for line in lines), lines
+    assert not any("hub" in line for line in lines)

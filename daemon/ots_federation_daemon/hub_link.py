@@ -173,11 +173,11 @@ class HubLink:
             except asyncio.CancelledError:
                 raise
             except grpc.aio.AioRpcError as exc:
-                logger.warning("Polaczenie z hubem %s: %s: %s", self._address,
+                logger.warning("%s %s: %s: %s", self._log_prefix, self._address,
                                exc.code(), exc.details())
                 self._record_error(f"{exc.code()}: {exc.details()}")
             except Exception as exc:
-                logger.warning("Polaczenie z hubem %s: %s", self._address, exc)
+                logger.warning("%s %s: %s", self._log_prefix, self._address, exc)
                 self._record_error(f"{type(exc).__name__}: {exc}")
             if self._changed.is_set():
                 continue
@@ -186,12 +186,16 @@ class HubLink:
             except TimeoutError:
                 pass
 
+    @property
+    def _log_prefix(self) -> str:
+        return "Polaczenie z hubem" if self.kind == "hub" else "Connection to partner"
+
     def _notify(self, value: bool) -> None:
         # Blad w callbacku (np. metryki) nie moze zerwac ani zablokowac sesji.
         try:
             self._on_state(value)
         except Exception:
-            logger.exception("Blad obslugi zmiany stanu polaczenia z hubem")
+            logger.exception("%s %s: error handling a state change", self._log_prefix, self._address)
 
     async def _session(self, groups: tuple[str, ...]) -> None:
         tls = self._tls or TlsFiles(
@@ -312,7 +316,7 @@ class HubLink:
             except grpc.aio.AioRpcError as exc:
                 if exc.code() == grpc.StatusCode.UNAVAILABLE:
                     raise
-                logger.warning("HealthCheck huba: %s", exc.code())
+                logger.warning("%s %s: HealthCheck %s", self._log_prefix, self._address, exc.code())
 
     @staticmethod
     async def _drain(stream) -> None:
@@ -324,7 +328,7 @@ class HubLink:
             try:
                 await self._on_event(event)
             except Exception:
-                logger.exception("Blad obslugi zdarzenia z huba")
+                logger.exception("%s %s: error handling an event", self._log_prefix, self._address)
 
     async def _read_rol(self, stream) -> None:
         async for program in stream:
@@ -333,7 +337,7 @@ class HubLink:
             try:
                 await self._on_rol(program)
             except Exception:
-                logger.exception("Blad obslugi ROL z huba")
+                logger.exception("%s %s: error handling a ROL", self._log_prefix, self._address)
 
     @staticmethod
     async def _finish(call) -> None:
