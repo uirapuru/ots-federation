@@ -602,3 +602,27 @@ def test_status_and_stop_end_sessions():
             assert h.states == [("FED-AAAA", True), ("FED-AAAA", False)]
 
     asyncio.run(main())
+
+
+def test_denied_peer_warns_once_per_interval(caplog):
+    """A removed TAK partner keeps sending HealthCheck every 3 s: one WARNING, then DEBUG."""
+    import logging
+    m = material()
+    h = Harness({"FED-AAAA": peer("FED-AAAA", m.ca_a), "FED-BBBB": peer("FED-BBBB", m.ca_a)})
+    now = [1000.0]
+    h.server._clock = lambda: now[0]
+
+    def denied(level):
+        return [r for r in caplog.records if r.levelno == level and "denied" in r.getMessage()]
+
+    async def scenario():
+        async with h.channel(m.client_a) as channel:
+            for _ in range(3):
+                assert await health_code(channel) == grpc.StatusCode.PERMISSION_DENIED
+            assert len(denied(logging.WARNING)) == 1 and len(denied(logging.DEBUG)) == 2
+            now[0] += 301
+            assert await health_code(channel) == grpc.StatusCode.PERMISSION_DENIED
+            assert len(denied(logging.WARNING)) == 2
+
+    with caplog.at_level(logging.DEBUG, logger="ots_federation_daemon.server"):
+        run(h, scenario)

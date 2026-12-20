@@ -11,7 +11,7 @@ the leaf (auth_context "x509_pem_cert") must chain, through the certificates
 the peer sent ("x509_pem_cert_chain", leaf excluded) and the pinned bundle,
 to a certificate of exactly one partner bundle. Otherwise PERMISSION_DENIED.
 
-Compatibility (FACTS B-D, TAK Server 5.8 and OTS 1.8.3 as clients):
+Compatibility, measured with TAK Server 5.8 and OTS 1.8.3 as clients:
 - ServerFederateGroupsStream sends streamUpdate SERVING first; without it TAK
   never opens ServerEventStream.
 - HealthCheck answers SERVING to a recognised partner (TAK every 3 s, OTS every 5 s).
@@ -51,6 +51,10 @@ logger = logging.getLogger(__name__)
 IDLE_TIMEOUT_S = 30.0
 # Longest issuer path we follow from the leaf to a pinned certificate.
 MAX_CHAIN_DEPTH = 8
+# A denied peer (e.g. a removed TAK partner health-checking every 3 s) is logged as a
+# WARNING once per this interval per certificate, otherwise at DEBUG.
+DENIED_LOG_INTERVAL_S = 300.0
+DENIED_LOG_MAX_PEERS = 1024
 
 
 @dataclass(frozen=True)
@@ -238,8 +242,11 @@ class FederationServer(fig_pb2_grpc.FederatedChannelServicer):
                  on_event: Callable[[str, fig_pb2.FederatedEvent], Awaitable[None]],
                  on_rol: Callable[[str, fig_pb2.ROL], Awaitable[None]],
                  on_state: Callable[[str, bool], None],
-                 env: str, idle_timeout: float = IDLE_TIMEOUT_S) -> None:
+                 env: str, idle_timeout: float = IDLE_TIMEOUT_S,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._bind = bind
+        self._clock = clock
+        self._denied_logged: dict[bytes, float] = {}
         self.port = port
         self._identity = identity
         self._partners = partners
@@ -352,10 +359,26 @@ class FederationServer(fig_pb2_grpc.FederatedChannelServicer):
         found = [partner for partner in self._partners().values()
                  if _chains_to(leaf, sent, self._bundle(partner.ca_pem))]
         if len(found) != 1:
-            logger.warning("Inbound peer %s (%s) matches %d federations, denied",
-                           context.peer(), leaf.subject.rfc4514_string(), len(found))
+            level = logging.WARNING if self._first_denial(leaf) else logging.DEBUG
+            logger.log(level, "Inbound peer %s (%s) matches %d federations, denied",
+                       context.peer(), leaf.subject.rfc4514_string(), len(found))
             return None
         return found[0]
+
+    def _first_denial(self, leaf: x509.Certificate) -> bool:
+        """True when this certificate was not reported in the last DENIED_LOG_INTERVAL_S."""
+        now = self._clock()
+        digest = leaf.fingerprint(hashes.SHA256())
+        last = self._denied_logged.get(digest)
+        if last is not None and now - last < DENIED_LOG_INTERVAL_S:
+            return False
+        if len(self._denied_logged) >= DENIED_LOG_MAX_PEERS:
+            self._denied_logged = {d: t for d, t in self._denied_logged.items()
+                                   if now - t < DENIED_LOG_INTERVAL_S}
+            if len(self._denied_logged) >= DENIED_LOG_MAX_PEERS:
+                self._denied_logged.clear()
+        self._denied_logged[digest] = now
+        return True
 
     async def _authorize(self, context) -> InboundPeer:
         partner = self._match(context)
