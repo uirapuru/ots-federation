@@ -227,7 +227,8 @@ def test_orphan_from_pid_file_terminated_before_spawn(tmp_path):
     fake = Kills({777: "/x/python -m ots_federation_daemon"})
     popen = Popen()
     sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen,
-                     kill=fake.kill, read_cmdline=fake.read)
+                     kill=fake.kill, read_cmdline=fake.read,
+                     read_cwd=lambda pid: str(tmp_path.resolve()))
     sup.start()
     try:
         gevent.sleep(0.05)
@@ -243,7 +244,8 @@ def test_unrelated_pid_in_pid_file_not_killed(tmp_path):
     fake = Kills({888: "/usr/bin/vim notes.txt"})
     popen = Popen()
     sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen,
-                     kill=fake.kill, read_cmdline=fake.read)
+                     kill=fake.kill, read_cmdline=fake.read,
+                     read_cwd=lambda pid: str(tmp_path.resolve()))
     sup.start()
     try:
         gevent.sleep(0.05)
@@ -388,7 +390,8 @@ def test_orphans_found_in_proc_are_reaped_too(tmp_path):
     fake = Kills({777: "/x/python -m ots_federation_daemon", 555: "/x/python -m ots_federation_daemon"})
     popen = Popen()
     sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen, kill=fake.kill,
-                     read_cmdline=fake.read, find_daemons=lambda root: [555] if root == tmp_path else [])
+                     read_cmdline=fake.read, read_cwd=lambda pid: str(tmp_path.resolve()),
+                     find_daemons=lambda root: [555] if root == tmp_path else [])
     sup.start()
     try:
         gevent.sleep(0.05)
@@ -411,6 +414,27 @@ def test_daemons_in_finds_a_real_process_by_its_folder(tmp_path):
             gevent.sleep(0.02)
         assert _daemons_in(tmp_path) == [proc.pid]
         assert _daemons_in(tmp_path / "other") == []
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_pid_file_process_with_other_cwd_is_not_killed(tmp_path):
+    """The daemon module name in a command line is not enough: a process from the pid file
+    that runs elsewhere (recycled pid) must be left alone."""
+    import subprocess
+    import sys
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    root = tmp_path / "root"
+    root.mkdir()
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "ots_federation_daemon"],
+                            cwd=elsewhere)
+    try:
+        (root / "daemon.pid").write_text(str(proc.pid))
+        sup = Supervisor(root, config(root), env_for(root), popen=Popen())
+        sup._reap_orphan()
+        assert proc.poll() is None
     finally:
         proc.kill()
         proc.wait()

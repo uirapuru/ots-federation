@@ -48,6 +48,13 @@ def _read_cmdline(pid: int) -> str | None:
         return None
 
 
+def _read_cwd(pid: int) -> str | None:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
 def _daemons_in(root: Path) -> list[int]:
     """Daemon processes started in root (cwd = root, "-m ots_federation_daemon"), from /proc.
     The pid file names only the last one; this also finds one a restart lost track of."""
@@ -131,7 +138,7 @@ class Supervisor:
     def __init__(self, root: Path, config: DaemonConfig, env: Mapping[str, str], *,
                  popen=subprocess.Popen, clock=time.monotonic, sleep=gevent.sleep,
                  lock_sleep=gevent.sleep, kill=os.kill, read_cmdline=_read_cmdline,
-                 find_daemons=_daemons_in) -> None:
+                 find_daemons=_daemons_in, read_cwd=_read_cwd) -> None:
         self._root = Path(root)
         self._config = config
         self._env = dict(env)
@@ -142,6 +149,7 @@ class Supervisor:
         self._kill = kill
         self._read_cmdline = read_cmdline
         self._find_daemons = find_daemons
+        self._read_cwd = read_cwd
         self._lock_fd: int | None = None
         self._greenlet = None
         self._proc = None
@@ -219,6 +227,8 @@ class Supervisor:
     def _reap(self, pid: int) -> None:
         cmdline = self._read_cmdline(pid)
         if cmdline is None or DAEMON_MODULE not in cmdline:
+            return
+        if self._read_cwd(pid) != str(self._root.resolve()):
             return
         logger.warning("Terminating orphaned federation daemon pid %s", pid)
         for sig in (signal.SIGTERM, signal.SIGKILL):
