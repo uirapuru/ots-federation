@@ -100,3 +100,27 @@ def test_quick_identity_changes_leave_one_supervisor(monkeypatch):
     running = [s for s in TrackedSupervisor.instances if s.running]
     assert len(running) == 1 and running[0] is plugin._supervisor
     assert running[0].env["FED_HUB_ADDRESS"] == "hub.example:9102"
+
+
+def test_stop_daemon_does_not_hang_on_a_held_lock(monkeypatch):
+    """At interpreter exit another greenlet may hold the lock forever: stop the daemon anyway."""
+    import gevent
+
+    class Stoppable:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(plugin_module, "STOP_LOCK_TIMEOUT", 0.1)
+    plugin = _plugin(monkeypatch, State("ots.example", None, [], ServerRole(False, 9100)))
+    supervisor = Stoppable()
+    plugin._supervisor = supervisor
+    holder = gevent.spawn(lambda: (plugin._daemon_lock.acquire(), gevent.sleep(30)))
+    gevent.sleep(0.01)
+    try:
+        with gevent.Timeout(5):
+            plugin._stop_daemon()
+        assert supervisor.stopped and plugin._supervisor is None
+    finally:
+        holder.kill()

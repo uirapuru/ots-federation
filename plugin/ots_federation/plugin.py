@@ -25,6 +25,8 @@ from .web import BASE, DISTRO, DaemonClient, create_blueprint, role_port
 VERSION = "0.3.0"
 BLUEPRINT_NAME = "ots_federation"
 ROOT_NAME = "federation"
+# Longest wait for the daemon lock when stopping (atexit must not hang at interpreter shutdown).
+STOP_LOCK_TIMEOUT = 5
 
 
 def default_server_name(app, env=None) -> str:
@@ -164,10 +166,17 @@ class FederationPlugin(Plugin):
             self._atexit = True
 
     def _stop_daemon(self) -> None:
-        with self._daemon_lock:
+        locked = self._daemon_lock.acquire(timeout=STOP_LOCK_TIMEOUT)
+        if not locked:
+            logger.warning("Federation daemon lock still held after %ss; stopping the daemon without it",
+                           STOP_LOCK_TIMEOUT)
+        try:
             supervisor, self._supervisor = self._supervisor, None
             if supervisor is not None:
                 supervisor.stop()
+        finally:
+            if locked:
+                self._daemon_lock.release()
 
     def _restart_daemon(self) -> None:
         """Hub and our name reach the daemon through its environment: restart it. The state
