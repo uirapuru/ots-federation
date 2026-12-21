@@ -78,9 +78,29 @@ przychodzącej nowej federacji. `__ANON__` nigdy nie jest grupą przychodzącą.
 ## Tryb external: hub i nazwa serwera z pliku .env
 
 W trybie `external` demon bierze adres huba, nazwę TLS huba i nazwę naszego serwera z `.env`
-(`OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME`, `OTS_FEDERATION_ENV_NAME`).
-Zmiana tych pól na ekranie wtyczki nie dochodzi do demona. Po każdej zmianie popraw `.env`
-i uruchom kontener demona ponownie. Inaczej ekran i demon pokazują różne wartości.
+(`OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME`, `OTS_FEDERATION_SERVER_NAME`
+albo starszej `OTS_FEDERATION_ENV_NAME`). Wtyczka czyta te same zmienne, więc bez zmian na ekranie
+oba procesy mają te same wartości. Zmiana tych pól na ekranie wtyczki nie dochodzi do demona.
+Po takiej zmianie popraw `.env` i uruchom kontener demona ponownie albo przywróć ustawienia
+domyślne. Inaczej ekran i demon pokazują różne wartości.
+
+## Zmienne wdrożenia działają po restarcie OTS
+
+Wtyczka czyta zmienne wdrożenia (`OTS_FQDN`, `OTS_FEDERATION_SERVER_*`, `OTS_FEDERATION_HUB_*`)
+raz, przy starcie OTS. Dotyczy to też pliku z `OTS_FEDERATION_HUB_CA_FILE`. Po zmianie zmiennej
+albo pliku zrestartuj OTS.
+
+## Port roli serwera w Compose nie idzie za ekranem
+
+Fragment `compose.federation.server.yaml` publikuje port z `OTS_FEDERATION_SERVER_PORT`. Port
+zmieniony na ekranie wtyczki nie zmienia publikacji w Compose. Ustaw wtedy ten sam numer w `.env`
+i uruchom kontenery ponownie.
+
+## Powrót do wersji 0.2 wymaga kopii zapasowej
+
+Wersja 0.3 zapisuje `state.json` w formacie 2. Wersja 0.2 tego formatu nie czyta i zgłasza
+uszkodzony stan (bez nadpisania pliku). Przed powrotem do 0.2 odtwórz kopię zapasową zrobioną
+przed aktualizacją.
 
 ## Identyfikatory „taklab” w ruchu sieciowym
 

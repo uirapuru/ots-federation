@@ -65,6 +65,7 @@ def write_daemon_files(root: Path, state: State, *,
         # Neither hub nor outbound direct link: our client identity is no longer used.
         for name in ("tls.key", "tls.crt"):
             (tls / name).unlink(missing_ok=True)
-    if not state.server_role.enabled:
+    if not state.server_role.enabled or not state.server_name:
+        # Off, or on but waiting for our server name (no name, no certificate).
         for name in ("server.key", "server.crt"):
             (tls / name).unlink(missing_ok=True)

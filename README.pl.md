@@ -46,7 +46,13 @@ Czego jeszcze nie ma:
 - Dla ścieżki bezpośredniej: adres i CA partnera, a przy połączeniach przychodzących otwarty port (zob. instalacja).
 - Osoba z dostępem do huba, która zarejestruje w nim nasze CA federacji. CA pobierzesz na ekranie
   wtyczki („Serwer i hub”, „Pobierz nasze CA”) albo z `GET /api/plugins/ots-federation/export-ca`.
-- CA huba, jego adres i nazwa TLS. Wpisz je na ekranie wtyczki po ustawieniu nazwy naszego serwera.
+- CA huba, jego adres i nazwa TLS: na ekranie wtyczki albo w zmiennych wdrożenia
+  (`OTS_FEDERATION_HUB_*`, opis w docs/install.md).
+
+Po instalacji wtyczka działa bez wizyty na ekranie. Nazwę naszego serwera bierze z `OTS_FQDN`,
+CA federacji zakłada przy pierwszym starcie, a rolę serwera włącza na porcie 9001. Zmienne
+wdrożenia i ekran zastępują te wartości. „Przywróć ustawienia domyślne” usuwa wartości zapisane
+na ekranie.
 
 Zaufanie: wtyczka zapisuje wklejone CA partnera (`partner_ca_pem`) i pokazuje jego odcisk.
 Przy łączu przez hub to hub decyduje, które serwery mogą ze sobą rozmawiać. Demon nie sprawdza wtedy CA partnera.

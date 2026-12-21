@@ -85,7 +85,7 @@ def test_daemon_and_ots_images_share_uid_gid():
 
 
 def test_version_consistent_across_package_and_deploy_files():
-    assert VERSION == "0.2.0"
+    assert VERSION == "0.3.0"
     daemon_init = (ROOT / "daemon/ots_federation_daemon/__init__.py").read_text()
     assert f'__version__ = "{VERSION}"' in daemon_init
     plugin = (ROOT / "plugin/ots_federation/plugin.py").read_text()
@@ -107,6 +107,33 @@ def test_compose_publishes_server_port_on_daemon_container():
     assert "OTS_FEDERATION_SERVER_BIND" in env["FED_SERVER_BIND"]
     # Diagnostics and metrics stay inside the Compose network.
     assert not any("9109" in p or "9110" in p for p in daemon["ports"])
+
+
+def test_compose_server_port_published_by_its_own_fragment():
+    """Subprocess mode: the ots container publishes the role port only through the optional
+    fragment, with the same variable the plugin reads for the role port."""
+    import yaml
+
+    main = yaml.safe_load((ROOT / "deploy/compose/compose.federation.yaml").read_text())
+    assert "ports" not in main["services"]["ots"]
+    server = yaml.safe_load((ROOT / "deploy/compose/compose.federation.server.yaml").read_text())
+    assert server["services"]["ots"]["ports"] == [
+        "${OTS_FEDERATION_SERVER_PORT:-9001}:${OTS_FEDERATION_SERVER_PORT:-9001}"]
+
+
+def test_compose_passes_deployment_settings_to_the_plugin():
+    import yaml
+
+    from ots_federation import settings
+
+    compose = yaml.safe_load((ROOT / "deploy/compose/compose.federation.yaml").read_text())
+    env = compose["services"]["ots"]["environment"]
+    for name in (settings.ENV_SERVER_NAME, settings.ENV_SERVER_ROLE, settings.ENV_SERVER_PORT,
+                 settings.ENV_HUB_ADDRESS, settings.ENV_HUB_SERVER_NAME, settings.ENV_HUB_CA_FILE):
+        # Empty when unset: the plugin then works the value out itself.
+        assert env[name] == "${" + name + ":-}", name
+    daemon = compose["services"]["federation-daemon"]["environment"]
+    assert "OTS_FEDERATION_SERVER_NAME" in daemon["FED_ENV_NAME"] and "OTS_FEDERATION_ENV_NAME" in daemon["FED_ENV_NAME"]
 
 
 def test_compose_external_daemon_runs_without_hub():

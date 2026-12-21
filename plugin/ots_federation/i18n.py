@@ -35,7 +35,7 @@ MESSAGES = {
         "incoming_group_exists": "Group {group} already exists on this server. Partner data needs a new group "
                                  "(or the incoming group of another federation).",
         "server_name_required": "Set our server name first: partners and the hub know this server by it.",
-        "server_name_missing": "Our server name is not set. Set it under Server and hub before adding a hub or a direct federation.",
+        "server_name_missing": "Our server name is not set: OTS_FQDN does not give it. Set it under Server and hub before adding a hub or a direct federation.",
         "scope_incoming_warning": "{group} receives data from partner {partner}: with this group checked we will pass it on.",
         "bad_link": "The connection is either direct or through the hub.",
         "bad_direction": "Choose who opens the connection: we or the partner.",
@@ -155,6 +155,33 @@ MESSAGES = {
         "probe_partner_ok": "The partner accepted our certificate in {ms} ms.",
         "inbound_needs_role": "Turn on the server role first (Server and hub tab).",
         "save_link": "Save connection",
+        "hub_ca_taken": "This CA is pinned as the partner CA of a direct federation. Paste the hub's own CA.",
+        "restore_needs_server_name": "Without saved settings this server would have no name, and the hub "
+                                     "and federations need it. Set OTS_FQDN or OTS_FEDERATION_SERVER_NAME first.",
+        "env_invalid": "The deployment variable {variable} has an invalid value. The plugin ignores it.",
+        "env_hub_incomplete": "The hub deployment variables are incomplete: the hub needs "
+                              "OTS_FEDERATION_HUB_ADDRESS and a CA (OTS_FEDERATION_HUB_CA_FILE or "
+                              "OTS_FEDERATION_HUB_CA_PEM). The plugin ignores them.",
+        "env_hub_ca_both": "Set the hub CA in one deployment variable only: OTS_FEDERATION_HUB_CA_FILE or "
+                           "OTS_FEDERATION_HUB_CA_PEM. The plugin ignores the hub from deployment variables.",
+        "env_hub_ca_unreadable": "The plugin cannot read the file named in {variable}. "
+                                 "It ignores the hub from deployment variables.",
+        "hub_ca_conflict": "The hub CA is also the partner CA of a direct federation. "
+                           "The plugin does not use this hub. Set a hub with its own CA.",
+        "source_default": "default set by the plugin",
+        "source_environment": "deployment variable",
+        "source_saved": "saved on this screen",
+        "setting_source": "Source: {source}",
+        "server_role_blocked": "The server role is on, but it starts only when our server name is set.",
+        "restore_defaults": "Restore default settings",
+        "restore_defaults_title": "Default settings",
+        "restore_defaults_hint": "Removes the server name, hub and server role saved on this screen. "
+                                 "The plugin then uses deployment variables and its own defaults. "
+                                 "Federations, the federation CA and certificates stay.",
+        "restore_defaults_confirm": "Restore default settings? The server name, hub and server role saved "
+                                    "on this screen will be removed. Federations stay.",
+        "restored_defaults": "Default settings restored.",
+        "nothing_saved": "Nothing is saved on this screen: the server uses default settings.",
     },
     "pl": {
         "csrf": "Strona wygasła. Odśwież ją i spróbuj ponownie.",
@@ -186,7 +213,7 @@ MESSAGES = {
         "incoming_group_exists": "Grupa {group} już jest na tym serwerze. Dane partnera trafiają do nowej grupy "
                                  "(albo do grupy przychodzącej innej federacji).",
         "server_name_required": "Najpierw ustaw nazwę naszego serwera: partnerzy i hub znają nas pod tą nazwą.",
-        "server_name_missing": "Nazwa naszego serwera nie jest ustawiona. Ustaw ją w zakładce Serwer i hub, zanim dodasz hub albo federację bezpośrednią.",
+        "server_name_missing": "Nazwa naszego serwera nie jest ustawiona: OTS_FQDN jej nie podaje. Ustaw ją w zakładce Serwer i hub, zanim dodasz hub albo federację bezpośrednią.",
         "scope_incoming_warning": "Do {group} trafia ruch partnera {partner}. Jeśli ją zaznaczysz, ruch partnera {partner} pójdzie dalej.",
         "bad_link": "Połączenie jest bezpośrednie albo przez hub.",
         "bad_direction": "Wybierz, kto nawiązuje połączenie: my czy partner.",
@@ -305,6 +332,33 @@ MESSAGES = {
         "probe_partner_ok": "Partner przyjął nasz certyfikat w {ms} ms.",
         "inbound_needs_role": "Najpierw włącz rolę serwera (zakładka Serwer i hub).",
         "save_link": "Zapisz połączenie",
+        "hub_ca_taken": "To CA jest przypięte jako CA partnera federacji bezpośredniej. Wklej CA huba.",
+        "restore_needs_server_name": "Bez zapisanych ustawień serwer nie miałby nazwy, a hub i federacje "
+                                     "jej potrzebują. Najpierw ustaw OTS_FQDN albo OTS_FEDERATION_SERVER_NAME.",
+        "env_invalid": "Zmienna wdrożenia {variable} ma błędną wartość. Wtyczka ją pomija.",
+        "env_hub_incomplete": "Brakuje zmiennych wdrożenia huba. Hub potrzebuje OTS_FEDERATION_HUB_ADDRESS "
+                              "i CA (OTS_FEDERATION_HUB_CA_FILE albo OTS_FEDERATION_HUB_CA_PEM). "
+                              "Wtyczka pomija te zmienne.",
+        "env_hub_ca_both": "CA huba ustaw tylko w jednej zmiennej wdrożenia: OTS_FEDERATION_HUB_CA_FILE "
+                           "albo OTS_FEDERATION_HUB_CA_PEM. Wtyczka pomija hub ze zmiennych wdrożenia.",
+        "env_hub_ca_unreadable": "Wtyczka nie może odczytać pliku z {variable}. "
+                                 "Pomija hub ze zmiennych wdrożenia.",
+        "hub_ca_conflict": "CA huba jest też CA partnera federacji bezpośredniej. "
+                           "Wtyczka nie używa tego huba. Ustaw hub z jego własnym CA.",
+        "source_default": "wartość domyślna wtyczki",
+        "source_environment": "zmienna wdrożenia",
+        "source_saved": "zapisane na tym ekranie",
+        "setting_source": "Źródło: {source}",
+        "server_role_blocked": "Rola serwera jest włączona, ale ruszy dopiero po ustawieniu nazwy naszego serwera.",
+        "restore_defaults": "Przywróć ustawienia domyślne",
+        "restore_defaults_title": "Ustawienia domyślne",
+        "restore_defaults_hint": "Usuwa nazwę serwera, hub i rolę serwera zapisane na tym ekranie. "
+                                 "Wtyczka wraca wtedy do zmiennych wdrożenia i własnych wartości domyślnych. "
+                                 "Federacje, CA federacji i certyfikaty zostają.",
+        "restore_defaults_confirm": "Przywrócić ustawienia domyślne? Nazwa serwera, hub i rola serwera "
+                                    "zapisane na tym ekranie znikną. Federacje zostają.",
+        "restored_defaults": "Przywrócono ustawienia domyślne.",
+        "nothing_saved": "Na tym ekranie nic nie zapisano: serwer działa na ustawieniach domyślnych.",
     },
 }
 

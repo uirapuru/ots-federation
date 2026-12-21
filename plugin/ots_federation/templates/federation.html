@@ -100,6 +100,7 @@
   <div class="card">
     <label for="s-name">{{ t.server_name }}</label>
     <div class="row"><input type="text" id="s-name" style="flex:1"><button id="s-save">{{ t.save }}</button></div>
+    <div class="muted" id="s-name-source"></div>
     <div class="muted">{{ t.server_hint }} {{ t.restart_note }}</div>
   </div>
   <div class="card">
@@ -116,6 +117,8 @@
     <label class="check"><input type="checkbox" id="r-enabled"> {{ t.server_role_enable }}</label>
     <label for="r-port">{{ t.server_port }}</label>
     <div class="row"><input type="number" id="r-port" min="1" max="65535" style="width:120px"><button id="r-save" class="primary">{{ t.save }}</button></div>
+    <div class="muted" id="r-source"></div>
+    <div class="warn hidden" id="r-blocked">{{ t.server_role_blocked }}</div>
     <div class="muted">{{ t.restart_note }}</div>
     <h3>{{ t.partner_details }}</h3>
     <div class="muted">{{ t.partner_details_hint }}</div>
@@ -135,8 +138,15 @@
     <label for="h-ca">{{ t.hub_ca }}</label>
     <textarea id="h-ca" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
     <div class="muted" id="h-fp"></div>
+    <div class="muted" id="h-source"></div>
     <div style="margin-top:8px"><button id="h-save" class="primary">{{ t.save }}</button></div>
     <div class="muted">{{ t.restart_note }}</div>
+  </div>
+  <div class="card">
+    <h3>{{ t.restore_defaults_title }}</h3>
+    <div class="muted">{{ t.restore_defaults_hint }}</div>
+    <div class="muted" id="x-saved"></div>
+    <div style="margin-top:8px"><button id="x-restore">{{ t.restore_defaults }}</button></div>
   </div>
 </section>
 
@@ -243,6 +253,7 @@
     var banner = $("banner");
     banner.querySelectorAll(".sticky").forEach(function (n) { n.remove(); });
     [s.ca_error, s.state_error].forEach(function (m) { if (m) banner.appendChild(el("div", {class: "error sticky", text: m})); });
+    (s.settings_problems || []).forEach(function (p) { banner.appendChild(el("div", {class: "warn sticky", text: p.message})); });
     if (!s.state_error && !s.server_name) banner.appendChild(el("div", {class: "note sticky", text: T.server_name_missing}));
   }
 
@@ -405,6 +416,13 @@
     var role = s.server_role || {enabled: false, port: 9001};
     $("r-enabled").checked = role.enabled; $("r-port").value = role.port;
     $("n-role-off").classList.toggle("hidden", role.enabled);
+    $("r-blocked").classList.toggle("hidden", !(role.enabled && !s.server_role_active));
+    var sources = s.sources || {};
+    function source(id, key) { $(id).textContent = sources[key] ? fmt("setting_source", {source: T["source_" + sources[key]]}) : ""; }
+    source("s-name-source", "server_name"); source("h-source", "hub"); source("r-source", "server_role");
+    var saved = s.saved_settings || [];
+    $("x-saved").textContent = saved.length ? "" : T.nothing_saved;
+    $("x-restore").disabled = !saved.length;
     loadConnection();
     if (s.hub) {
       $("h-address").value = s.hub.address; $("h-name").value = s.hub.server_name;
@@ -472,10 +490,17 @@
       .then(function () { notice(T.saved, "note"); refresh(); })
       .catch(function (e) { notice(e.message, "error"); });
   });
+  $("x-restore").addEventListener("click", function () {
+    if (!confirm(T.restore_defaults_confirm)) return;
+    $("x-restore").disabled = true;
+    request("POST", "/restore-defaults")
+      .then(function () { notice(T.restored_defaults, "note"); refresh(); })
+      .catch(function (e) { notice(e.message, "error"); $("x-restore").disabled = false; });
+  });
   function loadConnection() {
     request("GET", "/connection").then(function (c) {
       $("r-address").textContent = c.server_name || "–";
-      $("r-port-shown").textContent = c.enabled ? String(c.port) : "–";
+      $("r-port-shown").textContent = c.active ? String(c.port) : "–";
       $("r-fp").textContent = c.ca_fingerprint || "–";
     }).catch(function () {});
   }

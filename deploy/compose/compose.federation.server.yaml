@@ -1,0 +1,13 @@
+# Port roli serwera federacji w trybie subprocess (demon w kontenerze ots).
+#
+#   docker compose -f compose.yaml -f compose.federation.yaml -f compose.federation.server.yaml up -d
+#
+# Rola serwera jest domyślnie włączona na porcie 9001. Inny port ustaw w .env zmienną
+# OTS_FEDERATION_SERVER_PORT: ta sama zmienna ustawia port w wtyczce, więc oba numery się zgadzają.
+# Gdy wyłączasz rolę serwera (OTS_FEDERATION_SERVER_ROLE=off), nie dokładaj tego pliku.
+# W trybie external port publikuje usługa federation-daemon z compose.federation.yaml.
+
+services:
+  ots:
+    ports:
+      - "${OTS_FEDERATION_SERVER_PORT:-9001}:${OTS_FEDERATION_SERVER_PORT:-9001}"

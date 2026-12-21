@@ -37,7 +37,9 @@ from . import api_token
 from .daemon_files import write_daemon_files
 from .i18n import MESSAGES, pick_language, text
 from .pki import CaMissing, ensure_federation_ca, fingerprint, issue_hub_identity, issue_server_identity
-from .state import Federation, HubSettings, Scope, ServerRole, State, StateError, StateStore
+from . import settings as layers
+from .settings import SERVER_NAME_PATTERN, Defaults, ca_digests, hub_conflicts
+from .state import Federation, HubSettings, Saved, Scope, ServerRole, State, StateError, StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,6 @@ LOCAL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 MAX_MISSION_NAME = 128  # same rule as ots_federation_daemon.federations.valid_mission_name
 TECH_PREFIX = "fed_"
-SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 # Same as ots_federation_daemon.federations.HOSTNAME_PATTERN (RFC 1123 host name).
 HOSTNAME_PATTERN = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -146,13 +147,7 @@ def _ca_bundle(value) -> str:
 def _ca_digests(pem: str | bytes | None) -> frozenset[str]:
     """SHA-256 of every certificate of a bundle. The daemon maps an inbound partner to exactly
     one federation by its bundle, so two bundles sharing any certificate cannot coexist."""
-    if not pem:
-        return frozenset()
-    data = pem.encode("utf-8") if isinstance(pem, str) else pem
-    try:
-        return frozenset(c.fingerprint(hashes.SHA256()).hex() for c in x509.load_pem_x509_certificates(data))
-    except ValueError:
-        return frozenset()
+    return ca_digests(pem)
 
 
 def parse_address(value) -> tuple[str, int]:
@@ -347,23 +342,48 @@ class DaemonClient:
 
 # -- core ------------------------------------------------------------------------------
 
+def role_port(state: State) -> int:
+    """Port the daemon's server role listens on; 0 = off. The role cannot run without our
+    server name (its certificate carries the name), so an enabled role without one is off."""
+    return state.server_role.port if state.server_role.enabled and state.server_name else 0
+
+
+def identity_key(state: State) -> tuple:
+    """What the daemon reads from its environment: a change means a restart."""
+    hub = (state.hub.address, state.hub.server_name) if state.hub else None
+    return state.server_name, hub, role_port(state)
+
+
 class FederationService:
     """The single path of every change; the screen and (later) the remote API share it."""
 
-    def __init__(self, root: Path, adapter, *, default_server_name: Callable[[], str],
+    def __init__(self, root: Path, adapter, *, default_server_name: Callable[[], str] | None = None,
+                 defaults: Callable[[], Defaults] | None = None,
                  now=lambda: datetime.datetime.now(datetime.timezone.utc)) -> None:
+        """defaults: layers 1 and 2 of the server settings (settings.deployment_defaults);
+        without it only the server name comes from default_server_name, the rest is built in."""
         self.root = Path(root)
         self.store = StateStore(self.root)
         self.adapter = adapter
-        self._default_server_name = default_server_name
+        if defaults is None:
+            name = default_server_name or (lambda: "")
+            defaults = lambda: Defaults(server_name=name())  # noqa: E731
+        self._defaults = defaults
         self._now = now
         self._lock = threading.RLock()
+        self._reported: set = set()
 
     def load(self) -> State:
         state = self.store.load()
-        if not state.server_name:
-            state.server_name = self._default_server_name()
+        self._resolve(state)
         return state
+
+    def _resolve(self, state: State) -> None:
+        layers.resolve(state, self._defaults())
+        for problem in state.problems:
+            if problem not in self._reported:  # once per problem, not on every request
+                self._reported.add(problem)
+                logger.error("Federation settings: %s %s", problem.code, problem.variable)
 
     def change(self, mutate: Callable[[State], object]):
         """Load, check the CA, mutate, save, apply. Returns what mutate returned."""
@@ -373,6 +393,7 @@ class FederationService:
             # the change before anything is saved, and the first federation finds its CA ready.
             ca = ensure_federation_ca(self.root, has_federations=bool(state.federations))
             result = mutate(state)
+            self._resolve(state)
             self.store.save(state)
             try:
                 self._apply(state, ca)
@@ -468,6 +489,9 @@ class FederationService:
             raise Rejected(422, "server_name_required")
         if federation.direction == "inbound" and not state.server_role.enabled:
             raise Rejected(422, "server_role_disabled")
+        if federation.direction == "inbound" and not state.server_name:
+            # The server role presents a certificate with our name: without it nobody connects.
+            raise Rejected(422, "server_name_required")
         digests = _ca_digests(federation.partner_ca_pem)
         ours = _ca_digests(state.hub.ca_pem if state.hub is not None else None)
         try:
@@ -563,15 +587,15 @@ class FederationService:
         port = _port(body["port"]) if "port" in body else None
 
         def mutate(state: State) -> tuple[ServerRole, bool]:
-            before = state.server_role
-            role = ServerRole(enabled, before.port if port is None else port)
+            before = role_port(state)
+            role = ServerRole(enabled, state.server_role.port if port is None else port)
             if enabled and not state.server_name:
                 raise Rejected(422, "server_name_required")
             if not enabled and any(f.link == "direct" and f.direction == "inbound" for f in state.federations):
                 raise Rejected(409, "inbound_federations_exist")
-            state.server_role = role
-            effective = lambda r: r.port if r.enabled else 0  # noqa: E731
-            return role, effective(before) != effective(role)
+            state.saved.server_role = role
+            self._resolve(state)
+            return role, before != role_port(state)
 
         role, restart = self.change(mutate)
         logger.info("Federation server role set by %s: %s", author,
@@ -664,7 +688,11 @@ class FederationService:
                 if state.hub is None:
                     raise Rejected(422, "bad_hub_ca")
                 hub = HubSettings(hub.address, hub.server_name, state.hub.ca_pem)
-            state.hub = hub
+            if hub is not None and hub_conflicts(state, hub.ca_pem):
+                # Same rule as partner_ca_own, from the other side: a partner's CA is not the hub.
+                raise Rejected(409, "hub_ca_taken")
+            state.saved.hub, state.saved.hub_saved = hub, True
+            self._resolve(state)
 
         self.change(mutate)
         logger.info("Federation hub set by %s: %s", author, hub.address if hub else "none")
@@ -677,11 +705,31 @@ class FederationService:
         name = name.strip()
 
         def mutate(state: State) -> None:
-            state.server_name = name
+            state.saved.server_name = name
+            self._resolve(state)
 
         self.change(mutate)
         logger.info("Federation server name set to %s by %s", name, author)
         return name
+
+    def restore_defaults(self, author: str) -> tuple[State, bool]:
+        """Drop the saved server settings (layer 3). Federations, the federation CA and the
+        issued certificates stay. Returns the new state and whether the daemon must restart."""
+
+        def mutate(state: State) -> tuple[State, bool]:
+            before = identity_key(state)
+            state.saved = Saved()
+            self._resolve(state)
+            if not state.server_role.enabled and any(
+                    f.link == "direct" and f.direction == "inbound" for f in state.federations):
+                raise Rejected(409, "inbound_federations_exist")
+            if not state.server_name and (state.hub is not None or state.federations):
+                raise Rejected(409, "restore_needs_server_name")
+            return state, before != identity_key(state)
+
+        state, restart = self.change(mutate)
+        logger.info("Federation server settings restored to defaults by %s", author)
+        return state, restart
 
     # -- reading -----------------------------------------------------------------------
 
@@ -772,16 +820,28 @@ def _federation_dict(federation: Federation, viewers: list[str] | None = None,
     }
 
 
+def _settings_dict(state: State, language: str) -> dict:
+    """Where each server setting comes from, what is saved, what is wrong (for /state)."""
+    return {"server_role_active": role_port(state) != 0, "sources": dict(state.sources),
+            "saved_settings": state.saved.keys(),
+            "settings_problems": [{"code": p.code, "variable": p.variable,
+                                   "message": text(language, p.code, variable=p.variable)}
+                                  for p in state.problems]}
+
+
 def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Callable[[], str | None],
-                     default_server_name: Callable[[], str], daemon, status: Callable[[], dict | None],
+                     daemon, status: Callable[[], dict | None],
                      on_identity_change: Callable[[State], None],
+                     default_server_name: Callable[[], str] | None = None,
+                     defaults: Callable[[], Defaults] | None = None,
                      token_source: Callable[[], str | None] | None = None,
                      actor_prefix: str = api_token.DEFAULT_ACTOR_PREFIX) -> Blueprint:
     """daemon: DaemonClient-like; status: supervisor status; on_identity_change: hub, our name or
     the server role port changed (the daemon reads those from its environment, so it must restart);
+    defaults: layers 1 and 2 of the server settings (default_server_name alone: name only);
     token_source: api_token.token_source(), None keeps the routes session-only."""
     blueprint = Blueprint("ots_federation", __name__, template_folder="templates")
-    service = FederationService(root, adapter, default_server_name=default_server_name)
+    service = FederationService(root, adapter, default_server_name=default_server_name, defaults=defaults)
     blueprint.service = service  # for the plugin (start-up sync)
 
     token_guard = api_token.guard(admin_guard, token_source, _error)
@@ -821,7 +881,8 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
     @route("/state", token=True)
     def state():
         result: dict = {"server_name": None, "hub": None, "server_role": None, "federations": [],
-                        "ca_fingerprint": None,
+                        "server_role_active": False, "sources": None, "saved_settings": [],
+                        "settings_problems": [], "ca_fingerprint": None,
                         "ca_error": None, "state_error": None, "daemon": status(),
                         "users": adapter.list_users(), "groups": adapter.list_groups(),
                         "missions": adapter.list_missions()}
@@ -836,6 +897,7 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
             result["hub"] = {"address": current.hub.address, "server_name": current.hub.server_name,
                              "ca_fingerprint": _safe_fingerprint(current.hub.ca_pem)}
         result["server_role"] = {"enabled": current.server_role.enabled, "port": current.server_role.port}
+        result.update(_settings_dict(current, _language()))
         links: dict = {}
         if current.federations:
             try:
@@ -898,18 +960,36 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
             on_identity_change(service.load())
         return jsonify({"server_role": {"enabled": role.enabled, "port": role.port}})
 
+    @route("/restore-defaults", methods=("POST",), token=True)
+    def restore_defaults():
+        current, restart = service.restore_defaults(author())
+        if restart:
+            on_identity_change(current)
+        hub = None if current.hub is None else {
+            "address": current.hub.address, "server_name": current.hub.server_name,
+            "ca_fingerprint": _safe_fingerprint(current.hub.ca_pem)}
+        return jsonify({"server_name": current.server_name, "hub": hub,
+                        "server_role": {"enabled": current.server_role.enabled, "port": current.server_role.port},
+                        **_settings_dict(current, _language())})
+
     @route("/connection", token=True)
     def connection():
         """What the partner's administrator needs to point their server at ours."""
         current = service.load()
         ca = service.ca_pem()
         return jsonify({"server_name": current.server_name, "port": current.server_role.port,
-                        "enabled": current.server_role.enabled, "ca_pem": ca.decode("ascii"),
+                        "enabled": current.server_role.enabled, "active": role_port(current) != 0,
+                        "ca_pem": ca.decode("ascii"),
                         "ca_fingerprint": fingerprint(ca)})
 
     @route("/federations/<group>", methods=("DELETE",), token=True)
     def delete(group: str):
+        before = identity_key(service.load())
         service.delete(group, author())
+        after = service.load()
+        if identity_key(after) != before:
+            # A hub from deployment variables left out for clashing with this partner's CA is back.
+            on_identity_change(after)
         return jsonify({"deleted": group})
 
     @route("/diag")

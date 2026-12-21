@@ -12,7 +12,7 @@ from cryptography.x509.oid import NameOID
 from flask import Flask, abort, request
 
 from ots_federation.pki import ensure_federation_ca
-from ots_federation.state import Federation, HubSettings, ServerRole, State, StateStore
+from ots_federation.state import Federation, HubSettings, Saved, ServerRole, State, StateStore
 from ots_federation.web import BASE, DaemonUnavailable, FederationService, create_blueprint
 
 
@@ -471,8 +471,10 @@ def test_hub_needs_server_name_first(env_no_name, partner_ca):
 
 
 def _service(tmp_path, state):
+    """state's name, hub and role are saved on the screen (layer 3)."""
     root = tmp_path / "federation"
     ensure_federation_ca(root, has_federations=False)
+    state.saved = Saved(state.server_name, state.hub, state.hub is not None, state.server_role)
     StateStore(root).save(state)
     return root, FederationService(root, FakeAdapter(), default_server_name=lambda: "ots.example")
 
@@ -500,7 +502,7 @@ def test_identity_renewed_on_server_name_change(tmp_path):
     service.sync()
     assert {n: (tls / n).read_bytes() for n in first} == first  # unchanged: reused
     ca_before = (root / "ca" / "ca.pem").read_bytes()
-    state.server_name = "alpha.example"
+    state.saved.server_name = "alpha.example"
     StateStore(root).save(state)
     service.sync()
     assert (root / "ca" / "ca.pem").read_bytes() == ca_before
@@ -582,7 +584,8 @@ def test_create_direct_outbound(client_admin, env, bundle):
     pinned = (env["root"] / "daemon" / "partners" / f"{fed['group']}.pem").read_text()
     assert pinned.count("BEGIN CERTIFICATE") == 2
     assert (env["root"] / "daemon" / "tls" / "tls.crt").exists()
-    assert not (env["root"] / "daemon" / "tls" / "server.crt").exists()
+    # The server role is on by default, so its certificate is there too.
+    assert (env["root"] / "daemon" / "tls" / "server.crt").exists()
 
 
 def test_create_direct_inbound(client_admin, env, partner_ca):
@@ -663,6 +666,7 @@ def test_partner_ca_taken(client_admin, env, bundle, partner_ca, tmp_path):
 
 
 def test_server_role_disabled(client_admin, env, partner_ca):
+    assert client_admin.send("PUT", "/server-role", {"enabled": False}).status_code == 200
     _assert_error(_direct(client_admin, partner_ca, direction="inbound"), 422, "server_role_disabled")
     assert StateStore(env["root"]).load().federations == []
 
@@ -749,7 +753,7 @@ def test_connection_details(client_admin, env):
     client_admin.send("PUT", "/server-role", {"enabled": True, "port": 9443})
     details = client_admin.get("/connection").get_json()
     ca = (env["root"] / "ca" / "ca.pem").read_text()
-    assert details == {"server_name": "ots.example", "port": 9443, "enabled": True, "ca_pem": ca,
+    assert details == {"server_name": "ots.example", "port": 9443, "enabled": True, "active": True, "ca_pem": ca,
                        "ca_fingerprint": details["ca_fingerprint"]}
     assert len(details["ca_fingerprint"].split()) == 16
     assert "PRIVATE" not in details["ca_pem"]
@@ -764,7 +768,7 @@ def test_state_includes_link_status(client_admin, env, partner_ca):
     assert entry["link"] == "direct" and entry["direction"] == "outbound"
     assert entry["partner_address"] == "ots-b.example:9001"
     assert entry["link_status"] == {"kind": "direct-outbound", "connected": False, "last_error": "handshake failed"}
-    assert state["server_role"] == {"enabled": False, "port": 9001}
+    assert state["server_role"] == {"enabled": True, "port": 9001} and state["server_role_active"] is True
     env["daemon"].down = True
     assert client_admin.get("/state").get_json()["federations"][0]["link_status"] is None
 

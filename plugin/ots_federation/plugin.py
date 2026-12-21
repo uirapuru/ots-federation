@@ -15,11 +15,12 @@ from opentakserver.extensions import logger
 from opentakserver.plugins.Plugin import Plugin
 
 from .ots_adapter import OtsAdapter
+from .settings import deployment_defaults
 from .supervisor import DaemonConfig, Supervisor, daemon_environment
 from . import api_token
-from .web import BASE, DISTRO, DaemonClient, create_blueprint
+from .web import BASE, DISTRO, DaemonClient, create_blueprint, role_port
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 BLUEPRINT_NAME = "ots_federation"
 ROOT_NAME = "federation"
 
@@ -91,10 +92,13 @@ class FederationPlugin(Plugin):
         self._root = Path(app.config["OTS_DATA_FOLDER"]) / ROOT_NAME
         self._adapter = OtsAdapter(app)
         self._config = DaemonConfig.from_env(os.environ, self._root)
+        # Layers 1 and 2 of the server settings, read once: deployment variables change only
+        # with a restart anyway.
+        defaults = deployment_defaults(default_server_name(app), os.environ)
         blueprint = create_blueprint(
             root=self._root, adapter=self._adapter, admin_guard=roles_required("administrator"),
             current_username=lambda: getattr(current_user, "username", None),
-            default_server_name=lambda: default_server_name(app),
+            defaults=lambda: defaults,
             daemon=DaemonClient(self._config.diag_url, self._config.metrics_url),
             status=self.daemon_status, on_identity_change=lambda state: self._restart_daemon(),
             token_source=api_token.token_source(os.environ), actor_prefix=api_token.actor_prefix(os.environ))
@@ -109,6 +113,9 @@ class FederationPlugin(Plugin):
 
         self.blueprint = blueprint
         self._enabled = True
+        # The first sync of a fresh install sets everything up: the federation CA (partner data
+        # can be downloaded at once), the server certificate when the role is on and our name
+        # is known, and the daemon files.
         try:
             with app.app_context():
                 blueprint.service.sync()
@@ -131,7 +138,7 @@ class FederationPlugin(Plugin):
             logger.error("Federation daemon not started: %s: %s", type(error).__name__, error)
             return
         env = daemon_environment(self._app.config, os.environ, self._root, state.server_name, state.hub, admin,
-                                 state.server_role.port if state.server_role.enabled else 0)
+                                 role_port(state))
         self._supervisor = Supervisor(self._root, self._config, env)
         self._supervisor.start()
         if not self._atexit:

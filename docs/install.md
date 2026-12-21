@@ -26,6 +26,80 @@ Wtyczka domyślnie szuka demona w `<OTS_DATA_FOLDER>/federation/venv/bin/python`
 Inną ścieżkę wskaż zmienną `OTS_FEDERATION_DAEMON_PYTHON`. Po instalacji zrestartuj OTS.
 Demon może używać innego Pythona niż OTS (3.12 albo 3.13).
 
+## Ustawienia serwera po instalacji
+
+Wtyczka działa od razu po instalacji, bez wizyty na ekranie. Przy pierwszym starcie OTS:
+
+1. Ustawia nazwę serwera z `OTS_FQDN`. Ta nazwa trafia do certyfikatów: do SAN jako nazwa DNS,
+   a gdy `OTS_FQDN` jest adresem IP, jako adres IP.
+2. Zakłada CA federacji. Dane dla partnera (CA, nazwa serwera, port) można pobrać od razu.
+3. Włącza rolę serwera na porcie 9001 i wydaje certyfikat serwera.
+4. Ustawia hub, jeśli podasz go w zmiennych wdrożenia. Bez tych zmiennych hub zostaje pusty.
+
+Bez `OTS_FQDN` (i bez `OTS_FEDERATION_SERVER_NAME`) wtyczka startuje bez nazwy serwera. Rola
+serwera jest wtedy włączona, ale nie słucha. Ekran pokazuje to w karcie „Rola serwera”. Rola
+rusza, gdy ustawisz nazwę serwera na ekranie.
+
+Rola serwera włączona domyślnie znaczy, że każda instalacja słucha na porcie 9001. Port jest
+otwarty dla każdego, kto do niego dotrze, ale demon przyjmuje tylko partnera z certyfikatem
+podpisanym przez CA przypięte w federacji przychodzącej. Bez takiej federacji odrzuca każde
+połączenie. Jeśli nie potrzebujesz połączeń przychodzących, ustaw `OTS_FEDERATION_SERVER_ROLE=off`
+i nie publikuj portu.
+
+### Trzy warstwy ustawień
+
+Nazwa serwera, hub i rola serwera mają po trzy źródła. Wyższa warstwa wygrywa:
+
+1. wartości domyślne wtyczki: nazwa z `OTS_FQDN`, rola serwera włączona na porcie 9001, brak huba,
+2. zmienne wdrożenia (tabela niżej),
+3. zmiany zapisane na ekranie wtyczki albo przez token API.
+
+Ekran przy każdym ustawieniu pokazuje jego źródło. `GET /state` zwraca je w polu `sources`
+(`default`, `environment`, `saved`), a w `saved_settings` listę ustawień zapisanych na ekranie.
+Błędna wartość zmiennej nie zatrzymuje wtyczki: wtyczka ją pomija, zapisuje w dzienniku
+i pokazuje na ekranie (`settings_problems` w `GET /state`). Zmienne wtyczka czyta przy starcie OTS.
+
+| Zmienna | Znaczenie |
+|---|---|
+| `OTS_FEDERATION_SERVER_NAME` | Nazwa serwera. Zastępuje `OTS_FQDN`. |
+| `OTS_FEDERATION_SERVER_ROLE` | `on` albo `off` (także `true`/`false`, `1`/`0`, `yes`/`no`). Domyślnie `on`. |
+| `OTS_FEDERATION_SERVER_PORT` | Port roli serwera, który wtyczka podaje partnerowi. Domyślnie 9001. |
+| `OTS_FEDERATION_HUB_ADDRESS` | Adres huba, `host:port`. |
+| `OTS_FEDERATION_HUB_SERVER_NAME` | Nazwa TLS huba. Domyślnie nazwa hosta z adresu huba. |
+| `OTS_FEDERATION_HUB_CA_FILE` | Ścieżka do pliku PEM z CA huba (w kontenerze `ots`). |
+| `OTS_FEDERATION_HUB_CA_PEM` | CA huba wpisane wprost, zamiast pliku. Ustaw jedną z dwóch zmiennych CA. |
+
+Hub ze zmiennych wymaga adresu i CA. Gdy CA huba jest też CA partnera federacji bezpośredniej,
+wtyczka nie używa tego huba i pokazuje ostrzeżenie. Na ekranie i przez API taki hub dostaje
+odmowę `409 hub_ca_taken`.
+
+`OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME` i `OTS_FEDERATION_SERVER_PORT`
+czyta też usługa `federation-daemon` w trybie `external`. Znaczą tam to samo, więc jeden plik `.env`
+ustawia wtyczkę i demona.
+
+### Przywracanie ustawień domyślnych
+
+Przycisk „Przywróć ustawienia domyślne” w zakładce „Serwer i hub” usuwa nazwę serwera, hub i rolę
+serwera zapisane na ekranie. Wtyczka wraca wtedy do zmiennych wdrożenia i wartości domyślnych.
+To samo robi `POST /api/plugins/ots-federation/restore-defaults` (sesja administratora z tokenem
+CSRF albo token API).
+
+Przywrócenie nie usuwa federacji, CA federacji ani certyfikatów. Wtyczka odmawia, gdy po
+przywróceniu:
+
+- rola serwera byłaby wyłączona, a istnieją federacje przychodzące (`409 inbound_federations_exist`),
+- serwer nie miałby nazwy, a istnieje hub albo federacja (`409 restore_needs_server_name`).
+
+Gdy zmienia się nazwa serwera, hub albo port roli serwera, wtyczka uruchamia demona ponownie.
+
+### Aktualizacja z wersji 0.2
+
+Wersja 0.3 zapisuje `state.json` w nowym formacie (wersja 2). Nazwa serwera, hub i rola serwera
+z wersji 0.2 stają się ustawieniami zapisanymi na ekranie i działają jak dotąd. Rola serwera
+wyłączona w 0.2 zostaje wyłączona. Nową rolę domyślną (włączoną) dostaniesz po przywróceniu
+ustawień domyślnych. Wersja 0.2 nie czyta nowego formatu: przed powrotem do 0.2 odtwórz kopię
+zapasową zrobioną przed aktualizacją.
+
 ## Docker
 
     scripts/build.sh --images
@@ -35,9 +109,13 @@ i demonem w `/app/federation-venv`, ustawione `OTS_FEDERATION_DAEMON_PYTHON`) or
 `ots-federation/daemon:<wersja>` (sam demon, tryb `external`). Inny obraz bazowy:
 `scripts/build.sh --ots-image <obraz>`.
 
-Fragment `deploy/compose/compose.federation.yaml` dokładasz do oficjalnego `compose.yaml`:
+Fragmenty z `deploy/compose/` dokładasz do oficjalnego `compose.yaml`:
 
-    docker compose -f compose.yaml -f deploy/compose/compose.federation.yaml up -d
+    docker compose -f compose.yaml -f deploy/compose/compose.federation.yaml \
+        -f deploy/compose/compose.federation.server.yaml up -d
+
+`compose.federation.server.yaml` publikuje port roli serwera. Pomiń go, gdy wyłączasz rolę serwera
+(zob. „Ustawienia serwera po instalacji”).
 
 ### CoT SSL i wspólny katalog CA
 
@@ -71,10 +149,11 @@ poza sieć Compose: diagnostyka nie ma logowania.
 W trybie `subprocess` zmienne `FED_*` ustawia wtyczka. W trybie `external` fragment Compose ustawia
 je sam, a Ty podajesz w `.env`:
 
-- `OTS_FEDERATION_ENV_NAME`: nazwa serwera, ta sama co na ekranie wtyczki,
+- `OTS_FEDERATION_SERVER_NAME`: nazwa serwera. Starsza nazwa `OTS_FEDERATION_ENV_NAME` nadal działa
+  i ma pierwszeństwo dla demona. Wtyczka czyta tylko `OTS_FEDERATION_SERVER_NAME`,
 - `OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME`: adres huba i jego nazwa TLS. Potrzebne tylko
   wtedy, gdy federujesz przez hub. Przy samych połączeniach bezpośrednich zostaw je puste.
-  Wpisz te same wartości co na ekranie wtyczki: demon w trybie `external` nie czyta ich z wtyczki,
+  Wtyczka czyta te same zmienne. Nie zmieniaj huba na ekranie: demon w trybie `external` nie czyta go z wtyczki,
 - `OTS_RABBITMQ_USERNAME`, `OTS_RABBITMQ_PASSWORD` (oraz `OTS_RABBITMQ_SERVER_ADDRESS`, domyślnie `rabbitmq`): dostęp do RabbitMQ,
 - `OTS_FEDERATION_COT_HOST`: ta sama nazwa usługi CoT SSL co dla wtyczki,
 - `OTS_FEDERATION_DATA`: nazwa wolumenu (albo ścieżka katalogu) zamontowanego jako `/app/ots` w oficjalnym `compose.yaml`; musi się zgadzać, inaczej demon nie zobaczy CA ani plików federacji.
@@ -90,7 +169,8 @@ Połączenie bezpośrednie łączy nasz serwer z serwerem partnera bez huba. Są
 - wychodzące: nasz demon łączy się z adresem partnera,
 - przychodzące: partner łączy się z naszym serwerem federacji (rola serwera).
 
-Rolę serwera włączasz na ekranie wtyczki, w zakładce „Serwer i hub”, polem „Przyjmuj połączenia od partnerów”. Wtyczka zakłada wtedy certyfikat serwera
+Rola serwera jest domyślnie włączona (zob. „Ustawienia serwera po instalacji”). Na ekranie wtyczki
+zmieniasz ją w zakładce „Serwer i hub”, polem „Przyjmuj połączenia od partnerów”. Wtyczka zakłada certyfikat serwera
 (`server.crt`, `server.key`) z nazwą serwera w SAN i zapisuje port. Demon startuje serwer gRPC
 tylko wtedy, gdy oba pliki istnieją. Wyłączenie roli usuwa oba pliki. W trybie `subprocess` wtyczka
 uruchamia wtedy demona ponownie i serwer się zamyka. W trybie `external` serwer dalej słucha na porcie,
@@ -102,14 +182,15 @@ kontenera demona.
 Port musi być dostępny dla partnera. Domyślnie 9001.
 
 - Tryb `subprocess`: demon działa w kontenerze `ots`, więc ten kontener musi publikować port.
-  Dodaj w swoim pliku Compose do usługi `ots` sekcję `ports: ["9001:9001"]`. Port po prawej stronie
-  to port wpisany na ekranie wtyczki. Adres nasłuchu zmienia `OTS_FEDERATION_SERVER_BIND`
+  Robi to fragment `compose.federation.server.yaml`. Numer portu bierze z `OTS_FEDERATION_SERVER_PORT`
+  (domyślnie 9001), tak samo jak wtyczka. Jeśli zmienisz port na ekranie wtyczki, ustaw ten sam
+  numer w `OTS_FEDERATION_SERVER_PORT`. Adres nasłuchu zmienia `OTS_FEDERATION_SERVER_BIND`
   (domyślnie `0.0.0.0`).
 - Tryb `external`: port publikuje kontener `federation-daemon`. Fragment Compose ustawia w nim
   `FED_SERVER_PORT=9001` i `FED_SERVER_BIND` z `OTS_FEDERATION_SERVER_BIND`. Port na hoście wybierasz
-  zmienną `OTS_FEDERATION_SERVER_PORT` (domyślnie 9001). W tym trybie przełącznik roli na ekranie
-  wtyczki decyduje tylko o tym, czy istnieją pliki certyfikatu. Port, który wtyczka pokazuje
-  partnerowi, ustaw na ten sam numer co `OTS_FEDERATION_SERVER_PORT`.
+  zmienną `OTS_FEDERATION_SERVER_PORT` (domyślnie 9001). Wtyczka czyta tę samą zmienną i podaje
+  partnerowi ten numer. W tym trybie przełącznik roli na ekranie wtyczki decyduje tylko o tym,
+  czy istnieją pliki certyfikatu.
 
 Otwórz ten port w zaporze serwera i w zaporze sieci (grupa zabezpieczeń). Portów 9109 i 9110 nie otwieraj.
 
@@ -210,7 +291,7 @@ zamiast tego używać tokenu API:
 
 Token API otwiera tylko te trasy:
 
-- zmiany: `PUT /server`, `PUT /hub`, `PUT /server-role`, `POST /federations`,
+- zmiany: `PUT /server`, `PUT /hub`, `PUT /server-role`, `POST /restore-defaults`, `POST /federations`,
   `PUT /federations/<grupa>/scope|incoming|link`, `DELETE /federations/<grupa>`;
 - odczyt: `GET /state`, `GET /connection`, `GET /export-ca` (publiczny certyfikat CA).
 
@@ -225,7 +306,7 @@ do internetu bez TLS.
 
 ## Sprawdzenie
 
-    docker run --rm --entrypoint /app/venv/bin/python ots-federation/ots:0.2.0 -m pip check
+    docker run --rm --entrypoint /app/venv/bin/python ots-federation/ots:0.3.0 -m pip check
     RUN_DOCKER=1 .venv/bin/pytest tests/test_build.py -q
 
 ## Próba całości

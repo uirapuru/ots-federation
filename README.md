@@ -46,7 +46,13 @@ Not yet:
 - For a direct path: the partner's address and CA, and for incoming links an open port (see install guide).
 - Someone with access to the hub who registers our federation CA. Download the CA on the plugin
   screen ("Server and hub", "Download our CA") or from `GET /api/plugins/ots-federation/export-ca`.
-- The hub CA, address and TLS name, entered on the plugin screen after our server name.
+- The hub CA, address and TLS name: on the plugin screen, or in deployment variables
+  (`OTS_FEDERATION_HUB_*`, see the install guide).
+
+After installation the plugin works without a visit to the screen: our server name comes from
+`OTS_FQDN`, the federation CA is created on the first start, and the server role is on at port 9001.
+Deployment variables and the screen override these defaults; "Restore default settings" drops
+the values saved on the screen.
 
 Trust: the plugin stores the partner CA you paste (`partner_ca_pem`) and shows its fingerprint.
 On a hub link, the hub decides which servers may talk to each other; the daemon does not check

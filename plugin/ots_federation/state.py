@@ -1,11 +1,16 @@
-"""Plugin state: <root>/state.json (written atomically, mode 0600)."""
+"""Plugin state: <root>/state.json (written atomically, mode 0600).
+
+Version 2 keeps only the server settings saved on the screen (layer 3, see settings.py) and the
+federations. Version 1 files are read as before: the values they hold become saved settings.
+"""
 
 import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-STATE_VERSION = 1
+STATE_VERSION = 2
+READABLE_VERSIONS = (1, 2)
 
 
 class StateError(Exception):
@@ -52,11 +57,33 @@ class ServerRole:
 
 
 @dataclass
+class Saved:
+    """Server settings saved on the screen or through the token API (layer 3). None (and
+    hub_saved False) means "not saved": the default applies. hub_saved with hub None means the
+    administrator removed the hub on purpose, even when a deployment variable sets one."""
+    server_name: str | None = None
+    hub: HubSettings | None = None
+    hub_saved: bool = False
+    server_role: ServerRole | None = None
+
+    def keys(self) -> list[str]:
+        return [name for name, present in (("server_name", self.server_name is not None),
+                                           ("hub", self.hub_saved),
+                                           ("server_role", self.server_role is not None)) if present]
+
+
+@dataclass
 class State:
+    """server_name, hub and server_role are the values in force. StateStore.load() fills them
+    from the saved layer only; FederationService.load() resolves them over the defaults
+    (settings.resolve), which also sets sources and problems."""
     server_name: str = ""
     hub: HubSettings | None = None
     federations: list[Federation] = field(default_factory=list)
     server_role: ServerRole = field(default_factory=ServerRole)
+    saved: Saved = field(default_factory=Saved)
+    sources: dict = field(default_factory=dict, compare=False)
+    problems: list = field(default_factory=list, compare=False)
 
 
 def private_dir(path: Path) -> None:
@@ -112,25 +139,56 @@ class StateStore:
             raise StateError(f"cannot read {self.path}: {exc}") from exc
         try:
             raw = json.loads(text)
-            if not isinstance(raw, dict) or raw.get("version") != STATE_VERSION:
+            if not isinstance(raw, dict) or raw.get("version") not in READABLE_VERSIONS:
                 raise ValueError("unsupported state version")
-            hub = raw.get("hub")
-            role = raw.get("server_role") or {}
-            port = int(role.get("port", 9001))
-            if not 1 <= port <= 65535:
-                raise ValueError(f"server role port out of range: {port}")
+            saved = _saved_v1(raw) if raw["version"] == 1 else _saved_v2(raw.get("settings") or {})
             return State(
-                server_role=ServerRole(bool(role.get("enabled", False)), port),
-                server_name=raw.get("server_name", ""),
-                hub=HubSettings(hub["address"], hub["server_name"], hub["ca_pem"]) if hub else None,
+                server_name=saved.server_name or "", hub=saved.hub,
+                server_role=saved.server_role or ServerRole(), saved=saved,
                 federations=[_federation_from(f) for f in raw.get("federations", [])])
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise StateError(f"{self.path} is corrupted: {exc}") from exc
 
     def save(self, state: State) -> None:
-        data = {"version": STATE_VERSION, "server_name": state.server_name,
-                "hub": asdict(state.hub) if state.hub else None,
-                "server_role": asdict(state.server_role),
+        """Writes the saved layer (state.saved) and the federations, never the defaults."""
+        saved = state.saved
+        settings: dict = {}
+        if saved.server_name is not None:
+            settings["server_name"] = saved.server_name
+        if saved.hub_saved:
+            settings["hub"] = asdict(saved.hub) if saved.hub else None
+        if saved.server_role is not None:
+            settings["server_role"] = asdict(saved.server_role)
+        data = {"version": STATE_VERSION, "settings": settings,
                 "federations": [asdict(f) for f in state.federations]}
         private_dir(self.root)
         atomic_write(self.path, json.dumps(data, indent=2).encode("utf-8"))
+
+
+def _role(raw: dict) -> ServerRole:
+    port = int(raw.get("port", 9001))
+    if not 1 <= port <= 65535:
+        raise ValueError(f"server role port out of range: {port}")
+    return ServerRole(bool(raw.get("enabled", False)), port)
+
+
+def _hub(raw) -> HubSettings | None:
+    return HubSettings(raw["address"], raw["server_name"], raw["ca_pem"]) if raw else None
+
+
+def _saved_v1(raw: dict) -> Saved:
+    """Version 1 had no layers: what it holds stays in force as saved settings. Its server role
+    was always written (off unless turned on), so it stays saved too and the role does not
+    switch on by itself after an upgrade. An empty name and a missing hub were "not set"."""
+    return Saved(server_name=raw.get("server_name") or None, hub=_hub(raw.get("hub")),
+                 hub_saved=raw.get("hub") is not None, server_role=_role(raw.get("server_role") or {}))
+
+
+def _saved_v2(raw: dict) -> Saved:
+    if not isinstance(raw, dict):
+        raise ValueError("settings is not an object")
+    name = raw.get("server_name")
+    if name is not None and not isinstance(name, str):
+        raise ValueError("server_name is not a string")
+    return Saved(server_name=name, hub=_hub(raw.get("hub")), hub_saved="hub" in raw,
+                 server_role=_role(raw["server_role"]) if "server_role" in raw else None)

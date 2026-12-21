@@ -1,13 +1,16 @@
 # Federacja OTS dla oficjalnego Compose OpenTAKServer: fragment dokładany przez -f.
 #
-#   docker compose -f compose.yaml -f compose.federation.yaml up -d
+#   docker compose -f compose.yaml -f compose.federation.yaml -f compose.federation.server.yaml up -d
+#
+# compose.federation.server.yaml publikuje port roli serwera (domyślnie 9001). Rola serwera jest
+# domyślnie włączona. Gdy ją wyłączasz (OTS_FEDERATION_SERVER_ROLE=off), pomiń ten plik.
 #
 # Nazwy usług (ots, ots-cot-parser, eud_ssl itd.) dopasuj do swojego compose.yaml.
 # Opis instalacji: docs/install.md.
 
 # Obraz OTS z wtyczką ots-federation (scripts/build.sh --images).
 x-federation-ots-image: &federation-ots-image
-  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.2.0}"
+  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.3.0}"
 
 services:
   ots:
@@ -25,6 +28,15 @@ services:
       # W oficjalnym Compose gniazdo CoT SSL obsługuje osobny kontener eud_handler_ssl,
       # nie proces ots. Wpisz nazwę tej usługi (u Ciebie może być inna niż eud_ssl).
       OTS_FEDERATION_COT_HOST: "${OTS_FEDERATION_COT_HOST:-eud_ssl}"
+      # Ustawienia serwera ze zmiennych wdrożenia (puste = wtyczka ustala sama, opis w docs/install.md).
+      # Zmiana zapisana na ekranie wtyczki ma pierwszeństwo przed tymi zmiennymi.
+      OTS_FEDERATION_SERVER_NAME: "${OTS_FEDERATION_SERVER_NAME:-}"
+      OTS_FEDERATION_SERVER_ROLE: "${OTS_FEDERATION_SERVER_ROLE:-}"
+      OTS_FEDERATION_SERVER_PORT: "${OTS_FEDERATION_SERVER_PORT:-}"
+      OTS_FEDERATION_HUB_ADDRESS: "${OTS_FEDERATION_HUB_ADDRESS:-}"
+      OTS_FEDERATION_HUB_SERVER_NAME: "${OTS_FEDERATION_HUB_SERVER_NAME:-}"
+      # Ścieżka w kontenerze ots: plik CA huba zamontuj sam (sekcja volumes w swoim pliku).
+      OTS_FEDERATION_HUB_CA_FILE: "${OTS_FEDERATION_HUB_CA_FILE:-}"
     # /app/ots (CA serwera i katalog federation/) montuje już oficjalny compose.yaml
     # w usługach ots i eud_ssl, więc tu go nie dublujemy.
 
@@ -36,17 +48,14 @@ services:
   eud_tcp:
     <<: *federation-ots-image
 
-  # Tryb subprocess: demon działa w kontenerze ots, więc port roli serwera musi publikować
-  # kontener ots. Dodaj w swoim pliku (numer taki jak port roli na ekranie wtyczki):
-  #   services:
-  #     ots:
-  #       ports: ["9001:9001"]
+  # Tryb subprocess: demon działa w kontenerze ots, więc port roli serwera publikuje
+  # kontener ots. Robi to plik compose.federation.server.yaml.
   #
   # Opcjonalnie: osobny demon (tryb external) zamiast demona w kontenerze ots.
   # Wtedy ustaw w .env trzy zmienne usługi ots z komentarza wyżej i zmienne demona
   # (opis w docs/install.md). Uruchomienie: --profile external.
   federation-daemon:
-    image: "${OTS_FEDERATION_DAEMON_IMAGE:-ots-federation/daemon:0.2.0}"
+    image: "${OTS_FEDERATION_DAEMON_IMAGE:-ots-federation/daemon:0.3.0}"
     profiles: ["external"]
     restart: unless-stopped
     ports:
@@ -57,11 +66,12 @@ services:
       # kontener ots. Nie wystawiaj portów 9109 i 9110 na zewnątrz (brak sekcji ports).
       FED_DIAG_HOST: 0.0.0.0
       # Rola serwera (połączenia przychodzące od partnerów). Demon słucha w kontenerze na 9001;
-      # port na hoście ustawia OTS_FEDERATION_SERVER_PORT (sekcja ports niżej). Serwer startuje
-      # dopiero, gdy włączysz rolę serwera na ekranie wtyczki (powstają server.crt i server.key).
+      # port na hoście ustawia OTS_FEDERATION_SERVER_PORT (sekcja ports wyżej). Serwer startuje,
+      # gdy wtyczka założy server.crt i server.key (rola serwera włączona i znana nazwa serwera).
       FED_SERVER_PORT: "9001"
       FED_SERVER_BIND: "${OTS_FEDERATION_SERVER_BIND:-0.0.0.0}"
-      FED_ENV_NAME: "${OTS_FEDERATION_ENV_NAME:?Ustaw OTS_FEDERATION_ENV_NAME}"
+      # Ta sama nazwa co na ekranie wtyczki. OTS_FEDERATION_ENV_NAME zostaje dla starszych plików .env.
+      FED_ENV_NAME: "${OTS_FEDERATION_ENV_NAME:-${OTS_FEDERATION_SERVER_NAME:?Ustaw OTS_FEDERATION_SERVER_NAME}}"
       # Hub tylko dla federacji przez hub. Puste = brak huba (same połączenia bezpośrednie).
       FED_HUB_ADDRESS: "${OTS_FEDERATION_HUB_ADDRESS:-}"
       FED_HUB_SERVER_NAME: "${OTS_FEDERATION_HUB_SERVER_NAME:-}"

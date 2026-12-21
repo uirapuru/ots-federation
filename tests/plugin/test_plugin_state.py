@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ots_federation.daemon_files import write_daemon_files
 from ots_federation.pki import CaMissing, ensure_federation_ca, fingerprint, issue_hub_identity, issue_server_identity
-from ots_federation.state import Federation, HubSettings, Scope, ServerRole, State, StateError, StateStore
+from ots_federation.state import Federation, HubSettings, Saved, Scope, ServerRole, State, StateError, StateStore
 from ots_federation_daemon.federations import FederationEntry
 from ots_federation_daemon.federations import Scope as DScope
 from ots_federation_daemon.federations import parse_federations
@@ -52,9 +52,10 @@ def test_corrupted_state_raises_and_keeps_file(tmp_path):
 def test_state_roundtrip_and_mode(tmp_path):
     store = StateStore(tmp_path)
     assert store.load() == State()
-    state = State("srv", HubSettings("hub:443", "hub", "PEM"), [
+    hub = HubSettings("hub:443", "hub", "PEM")
+    state = State("srv", hub, [
         Federation("fed-ab12", "FED-AB12", "p", "CA", Scope(False, ("g",), ("m",)), "in",
-                   ("pg",), "fedtech", "admin", "2026-12-19")])
+                   ("pg",), "fedtech", "admin", "2026-12-19")], saved=Saved("srv", hub, True))
     store.save(state)
     assert store.load() == state
     assert stat.S_IMODE(os.stat(tmp_path / "state.json").st_mode) == 0o600
@@ -146,7 +147,7 @@ def test_old_state_loads_as_hub_links(tmp_path):
 
 def test_direct_state_roundtrip(tmp_path):
     state = State("srv", None, [_direct("FED-AB12", "outbound", partner_address="h:1", partner_server_name="h")],
-                  ServerRole(True, 9100))
+                  ServerRole(True, 9100), Saved("srv", server_role=ServerRole(True, 9100)))
     StateStore(tmp_path).save(state)
     assert StateStore(tmp_path).load() == state
 
@@ -243,7 +244,68 @@ def test_state_with_role_port_out_of_range_is_corrupted(tmp_path, port):
     store = StateStore(tmp_path)
     store.save(State())
     raw = json.loads((tmp_path / "state.json").read_text())
-    raw["server_role"] = {"enabled": True, "port": port}
+    raw["settings"]["server_role"] = {"enabled": True, "port": port}
     (tmp_path / "state.json").write_text(json.dumps(raw))
     with pytest.raises(StateError):
         store.load()
+
+
+def test_v1_state_values_become_saved_settings(tmp_path):
+    """An upgrade keeps what version 1 held: name, hub and role become layer 3."""
+    old = {"version": 1, "server_name": "ots-a.example.org",
+           "hub": {"address": "hub.example.org:9102", "server_name": "hub.example.org", "ca_pem": "HUBCA"},
+           "server_role": {"enabled": True, "port": 9443}, "federations": []}
+    (tmp_path / "state.json").write_text(json.dumps(old))
+    state = StateStore(tmp_path).load()
+    assert state.saved == Saved("ots-a.example.org", HubSettings("hub.example.org:9102", "hub.example.org", "HUBCA"),
+                                True, ServerRole(True, 9443))
+    assert state.saved.keys() == ["server_name", "hub", "server_role"]
+
+
+def test_v1_state_without_name_and_hub_leaves_them_to_defaults(tmp_path):
+    """Version 1 wrote the role always (off by default): it stays off after the upgrade."""
+    old = {"version": 1, "server_name": "", "hub": None,
+           "server_role": {"enabled": False, "port": 9001}, "federations": []}
+    (tmp_path / "state.json").write_text(json.dumps(old))
+    state = StateStore(tmp_path).load()
+    assert state.saved == Saved(None, None, False, ServerRole(False, 9001))
+
+
+def test_v1_state_is_rewritten_as_v2_with_the_same_settings(tmp_path):
+    old = {"version": 1, "server_name": "srv", "hub": None, "federations": []}
+    (tmp_path / "state.json").write_text(json.dumps(old))
+    store = StateStore(tmp_path)
+    store.save(store.load())
+    raw = json.loads((tmp_path / "state.json").read_text())
+    assert raw["version"] == 2
+    assert raw["settings"] == {"server_name": "srv", "server_role": {"enabled": False, "port": 9001}}
+    assert store.load().saved == Saved("srv", None, False, ServerRole(False, 9001))
+
+
+def test_v2_saved_hub_removal_is_kept(tmp_path):
+    store = StateStore(tmp_path)
+    store.save(State(saved=Saved(hub=None, hub_saved=True)))
+    assert json.loads((tmp_path / "state.json").read_text())["settings"] == {"hub": None}
+    assert store.load().saved == Saved(hub_saved=True)
+
+
+def test_v2_empty_settings_save_nothing(tmp_path):
+    store = StateStore(tmp_path)
+    store.save(State("ignored", HubSettings("h:1", "h", "X"), [], ServerRole(True, 1)))
+    assert json.loads((tmp_path / "state.json").read_text())["settings"] == {}
+    assert store.load() == State()
+
+
+@pytest.mark.parametrize("settings", ["text", {"server_name": 5}, {"server_role": {"port": "x"}}])
+def test_v2_bad_settings_are_corrupted(tmp_path, settings):
+    (tmp_path / "state.json").write_text(json.dumps({"version": 2, "settings": settings, "federations": []}))
+    with pytest.raises(StateError):
+        StateStore(tmp_path).load()
+
+
+def test_server_files_removed_while_role_waits_for_a_name(tmp_path):
+    state = State("srv", None, [], ServerRole(True, 9001))
+    write_daemon_files(tmp_path, state, tech_identities={}, ots_ca_pem=b"X", server_identity=(b"S", b"SK"))
+    state.server_name = ""
+    write_daemon_files(tmp_path, state, tech_identities={}, ots_ca_pem=b"X")
+    assert not (tmp_path / "daemon/tls/server.crt").exists()

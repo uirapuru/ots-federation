@@ -4,7 +4,7 @@
 # run_direct.sh (etap 2) używa tego pliku dla ofd-a, ofd-b i ofd-c: E2E_K3D_NETWORK to wtedy wspólna
 # sieć próby (ofd-net), a compose.subnet.yaml nadaje sieci domyślnej stałą podsieć.
 x-ots: &ots
-  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.2.0}"
+  image: "${OTS_FEDERATION_OTS_IMAGE:-ots-federation/ots:0.3.0}"
   env_file: ots.env
   volumes:
     - "${E2E_DATA:?}:/app/ots:rw"
