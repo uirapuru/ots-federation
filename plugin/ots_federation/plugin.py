@@ -25,11 +25,18 @@ BLUEPRINT_NAME = "ots_federation"
 ROOT_NAME = "federation"
 
 
-def default_server_name(app) -> str:
-    """OTS_FQDN when set. A container hostname is never a good certificate name: without
-    OTS_FQDN the name stays empty and the admin sets it before the hub."""
-    fqdn = str(app.config.get("OTS_FQDN") or "").strip()
-    return fqdn if fqdn and fqdn != "_" else ""
+def default_server_name(app, env=None) -> str:
+    """OTS_FQDN from the OTS configuration, else from the process environment: OTS 1.8.3 and
+    1.8.4 have no OTS_FQDN in DefaultConfig and create_app does not copy the environment into
+    app.config, so in a container the variable usually arrives only as an environment variable.
+    "_" (the nginx catch-all of the OTS images) means not set. A container hostname is never a
+    good certificate name: without OTS_FQDN the name stays empty and the admin sets it."""
+    env = os.environ if env is None else env
+    for value in (app.config.get("OTS_FQDN"), env.get("OTS_FQDN")):
+        fqdn = str(value or "").strip()
+        if fqdn and fqdn != "_":
+            return fqdn
+    return ""
 
 
 class FederationPlugin(Plugin):

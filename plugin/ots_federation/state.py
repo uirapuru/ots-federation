@@ -11,6 +11,7 @@ from pathlib import Path
 
 STATE_VERSION = 2
 READABLE_VERSIONS = (1, 2)
+V1_COPY = "state.v1.json"  # version 1 file kept once, before the first version 2 write
 
 
 class StateError(Exception):
@@ -84,6 +85,7 @@ class State:
     saved: Saved = field(default_factory=Saved)
     sources: dict = field(default_factory=dict, compare=False)
     problems: list = field(default_factory=list, compare=False)
+    default_server_name: str = field(default="", compare=False)  # layers 1 and 2 only
 
 
 def private_dir(path: Path) -> None:
@@ -129,6 +131,7 @@ class StateStore:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.path = self.root / "state.json"
+        self.v1_copy = self.root / V1_COPY
 
     def load(self) -> State:
         try:
@@ -162,7 +165,21 @@ class StateStore:
         data = {"version": STATE_VERSION, "settings": settings,
                 "federations": [asdict(f) for f in state.federations]}
         private_dir(self.root)
+        self._keep_v1()
         atomic_write(self.path, json.dumps(data, indent=2).encode("utf-8"))
+
+    def _keep_v1(self) -> None:
+        """Before version 2 replaces a version 1 file, copy it once to state.v1.json (0600):
+        plugin 0.2 reads only version 1, so going back needs that copy."""
+        if self.v1_copy.exists():
+            return
+        try:
+            old = self.path.read_bytes()
+            version = json.loads(old).get("version")
+        except (OSError, ValueError, AttributeError):
+            return
+        if version == 1:
+            atomic_write(self.v1_copy, old, 0o600)
 
 
 def _role(raw: dict) -> ServerRole:

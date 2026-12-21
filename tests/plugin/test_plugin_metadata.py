@@ -155,4 +155,26 @@ def test_default_server_name_never_uses_hostname(fqdn, expected):
     class App:
         config = {} if fqdn is None else {"OTS_FQDN": fqdn}
 
-    assert plugin_module.default_server_name(App()) == expected
+    assert plugin_module.default_server_name(App(), {}) == expected
+
+
+class _NoConfig:
+    config = {}
+
+
+@pytest.mark.parametrize("config, env, expected", [
+    ({}, {"OTS_FQDN": "ots.example.org"}, "ots.example.org"),   # OTS 1.8.x: only the environment
+    ({}, {"OTS_FQDN": "_"}, ""),
+    ({"OTS_FQDN": "_"}, {"OTS_FQDN": "env.example.org"}, "env.example.org"),
+    ({"OTS_FQDN": "cfg.example.org"}, {"OTS_FQDN": "env.example.org"}, "cfg.example.org"),
+])
+def test_default_server_name_falls_back_to_the_environment(config, env, expected):
+    class App:
+        pass
+    App.config = config
+    assert plugin_module.default_server_name(App(), env) == expected
+
+
+def test_default_server_name_reads_os_environ(monkeypatch):
+    monkeypatch.setenv("OTS_FQDN", "ots.example.org")
+    assert plugin_module.default_server_name(_NoConfig()) == "ots.example.org"

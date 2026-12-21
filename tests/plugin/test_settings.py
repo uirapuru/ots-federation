@@ -508,3 +508,116 @@ def test_daemon_gets_no_server_port_while_the_role_waits_for_a_name(monkeypatch)
     plugin = _plugin(monkeypatch, State("", None, [], ServerRole(True, 9001)))
     plugin._start_daemon()
     assert FakeSupervisor.created[0].env["FED_SERVER_PORT"] == "0"
+
+
+# -- review fixes ---------------------------------------------------------------------------------
+
+JUNK_BLOCK = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+
+
+def _leaf(tmp_path):
+    from ots_federation.pki import issue_hub_identity
+    ca_pem, ca_key = ensure_federation_ca(tmp_path / "leaf-ca", has_federations=False)
+    return issue_hub_identity(ca_pem, ca_key, "leaf.example.org")[0].decode().split("-----END CERTIFICATE-----")[0] \
+        + "-----END CERTIFICATE-----\n"
+
+
+def test_hub_ca_with_a_junk_block_is_refused_everywhere(tmp_path, partner_ca):
+    """A broken block after a pinned partner CA must not slip past the clash check."""
+    from ots_federation.settings import ca_digests, hub_ca_bundle
+    bad = partner_ca + JUNK_BLOCK
+    assert hub_ca_bundle(bad) is None
+    assert ca_digests(bad) == ca_digests(partner_ca) and ca_digests(partner_ca)
+    server = Server(tmp_path, fqdn="ots.example.org")
+    assert _outbound(server, partner_ca).status_code == 201
+    hub = {"address": "hub.example.org:9102", "server_name": "hub.example.org", "ca_pem": bad}
+    _error(server.send("PUT", "/hub", hub), 422, "bad_hub_ca")
+    env = {"OTS_FEDERATION_HUB_ADDRESS": "hub.example.org:9102", "OTS_FEDERATION_HUB_CA_PEM": bad}
+    assert [p.code for p in deployment_defaults("", env).problems] == ["env_invalid"]
+
+
+def test_hub_ca_must_be_a_ca_and_is_stored_re_encoded(tmp_path, hub_ca):
+    from ots_federation.settings import hub_ca_bundle
+    assert hub_ca_bundle(_leaf(tmp_path)) is None
+    two = _ca(tmp_path, "root-a") + _ca(tmp_path, "root-b")
+    assert hub_ca_bundle("comment line\n" + two + "trailer\n") == two
+    server = Server(tmp_path, fqdn="ots.example.org")
+    hub = {"address": "hub.example.org:9102", "server_name": "hub.example.org", "ca_pem": "note\n" + hub_ca}
+    assert server.send("PUT", "/hub", hub).status_code == 200
+    assert server.tls("hub-ca.pem").read_text() == hub_ca
+
+
+def test_saved_hub_with_trailing_text_still_clashes(tmp_path, partner_ca):
+    """Older state may hold a hub CA with text after it: the check reads its blocks one by one."""
+    first = Server(tmp_path, fqdn="ots.example.org")
+    assert _inbound(first, partner_ca).status_code == 201
+    raw = json.loads((first.root / "state.json").read_text())
+    raw["settings"]["hub"] = {"address": "hub.example.org:9102", "server_name": "hub.example.org",
+                              "ca_pem": partner_ca + JUNK_BLOCK}
+    (first.root / "state.json").write_text(json.dumps(raw))
+    state = Server(tmp_path, fqdn="ots.example.org").get("/state")
+    assert state["hub"] is None and "hub_ca_conflict" in [p["code"] for p in state["settings_problems"]]
+
+
+def test_first_v2_write_keeps_the_v1_file_once(tmp_path):
+    import os
+    import stat
+    _write_v1(tmp_path, server_name="manual.example.org", hub=None, server_role={"enabled": False, "port": 9001})
+    original = (tmp_path / "federation" / "state.json").read_bytes()
+    server = Server(tmp_path, fqdn="ots.example.org")
+    copy = server.root / "state.v1.json"
+    assert copy.read_bytes() == original
+    assert stat.S_IMODE(os.stat(copy).st_mode) == 0o600
+    assert server.send("PUT", "/server", {"name": "other.example.org"}).status_code == 200
+    assert copy.read_bytes() == original
+
+
+def test_fresh_install_writes_no_v1_copy(tmp_path):
+    server = Server(tmp_path, fqdn="ots.example.org")
+    assert server.send("PUT", "/server", {"name": "other.example.org"}).status_code == 200
+    assert not (server.root / "state.v1.json").exists()
+
+
+def test_variables_that_break_federations_are_reported(tmp_path, partner_ca):
+    first = Server(tmp_path, fqdn="ots.example.org")
+    assert _inbound(first, partner_ca).status_code == 201
+    # Between restarts the deployment turns the role off and loses OTS_FQDN.
+    server = Server(tmp_path, fqdn="", env={"OTS_FEDERATION_SERVER_ROLE": "off"})
+    codes = [p["code"] for p in server.get("/state")["settings_problems"]]
+    assert codes == ["inbound_without_role", "federations_without_name"]
+    assert len(server.get("/state")["federations"]) == 1
+
+
+def test_trailing_dot_is_dropped_from_server_names(tmp_path):
+    assert deployment_defaults("ots.example.org.", {}).server_name == "ots.example.org"
+    assert deployment_defaults("", {"OTS_FEDERATION_SERVER_NAME": "fed.example.org."}).server_name == "fed.example.org"
+    server = Server(tmp_path, fqdn="ots.example.org")
+    assert server.send("PUT", "/server", {"name": "new.example.org."}).get_json()["server_name"] == "new.example.org"
+
+
+def test_ipv6_server_name_is_reported_not_used():
+    defaults = deployment_defaults("2001:db8::7", {})
+    assert defaults.server_name == "" and defaults.problems == (Problem("env_invalid", "OTS_FQDN"),)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "large", "directory"])
+def test_hub_ca_file_that_is_not_a_small_file_does_not_hang(tmp_path, kind):
+    import os
+    path = tmp_path / "ca"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "large":
+        path.write_text("x" * 70000)
+    else:
+        path.mkdir()
+    env = {"OTS_FEDERATION_HUB_ADDRESS": "hub.example.org:9102", "OTS_FEDERATION_HUB_CA_FILE": str(path)}
+    assert [p.code for p in deployment_defaults("", env).problems] == ["env_hub_ca_unreadable"]
+
+
+def test_state_shows_the_default_name_for_the_restore_warning(tmp_path):
+    server = Server(tmp_path, fqdn="ots.example.org")
+    assert server.send("PUT", "/server", {"name": "manual.example.org"}).status_code == 200
+    state = server.get("/state")
+    assert (state["server_name"], state["default_server_name"]) == ("manual.example.org", "ots.example.org")
+    html = server.client.get(BASE + "/ui", headers={"X-Test-Role": "administrator"}).get_data(as_text=True)
+    assert "restore_defaults_rename" in html

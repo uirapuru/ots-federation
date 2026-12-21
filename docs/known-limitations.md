@@ -99,8 +99,9 @@ i uruchom kontenery ponownie.
 ## Powrót do wersji 0.2 wymaga kopii zapasowej
 
 Wersja 0.3 zapisuje `state.json` w formacie 2. Wersja 0.2 tego formatu nie czyta i zgłasza
-uszkodzony stan (bez nadpisania pliku). Przed powrotem do 0.2 odtwórz kopię zapasową zrobioną
-przed aktualizacją.
+uszkodzony stan (bez nadpisania pliku). Przy pierwszym starcie 0.3 wtyczka kopiuje stary plik
+do `state.v1.json`. Przed powrotem do 0.2 zastąp nim `state.json`. Federacje dodane po aktualizacji
+nie trafią do tej kopii.
 
 ## Identyfikatory „taklab” w ruchu sieciowym
 

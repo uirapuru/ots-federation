@@ -31,10 +31,16 @@ Demon może używać innego Pythona niż OTS (3.12 albo 3.13).
 Wtyczka działa od razu po instalacji, bez wizyty na ekranie. Przy pierwszym starcie OTS:
 
 1. Ustawia nazwę serwera z `OTS_FQDN`. Ta nazwa trafia do certyfikatów: do SAN jako nazwa DNS,
-   a gdy `OTS_FQDN` jest adresem IP, jako adres IP.
+   a gdy `OTS_FQDN` jest adresem IPv4, jako adres IP.
 2. Zakłada CA federacji. Dane dla partnera (CA, nazwa serwera, port) można pobrać od razu.
 3. Włącza rolę serwera na porcie 9001 i wydaje certyfikat serwera.
 4. Ustawia hub, jeśli podasz go w zmiennych wdrożenia. Bez tych zmiennych hub zostaje pusty.
+
+Wtyczka czyta `OTS_FQDN` z konfiguracji OTS, a gdy jej tam nie ma, ze zmiennej środowiskowej
+procesu OTS. OTS 1.8.3 i 1.8.4 nie przenoszą tej zmiennej do konfiguracji, więc w kontenerze
+liczy się zmienna środowiskowa usługi `ots`. Wartość `_` znaczy „brak nazwy”. Kropka na końcu
+nazwy (`ots.example.org.`) jest usuwana. Adres IPv6 nie może być nazwą serwera: wtyczka go pomija
+i pokazuje ostrzeżenie. Użyj wtedy nazwy DNS.
 
 Bez `OTS_FQDN` (i bez `OTS_FEDERATION_SERVER_NAME`) wtyczka startuje bez nazwy serwera. Rola
 serwera jest wtedy włączona, ale nie słucha. Ekran pokazuje to w karcie „Rola serwera”. Rola
@@ -66,16 +72,26 @@ i pokazuje na ekranie (`settings_problems` w `GET /state`). Zmienne wtyczka czyt
 | `OTS_FEDERATION_SERVER_PORT` | Port roli serwera, który wtyczka podaje partnerowi. Domyślnie 9001. |
 | `OTS_FEDERATION_HUB_ADDRESS` | Adres huba, `host:port`. |
 | `OTS_FEDERATION_HUB_SERVER_NAME` | Nazwa TLS huba. Domyślnie nazwa hosta z adresu huba. |
-| `OTS_FEDERATION_HUB_CA_FILE` | Ścieżka do pliku PEM z CA huba (w kontenerze `ots`). |
-| `OTS_FEDERATION_HUB_CA_PEM` | CA huba wpisane wprost, zamiast pliku. Ustaw jedną z dwóch zmiennych CA. |
+| `OTS_FEDERATION_HUB_CA_FILE` | Ścieżka do pliku PEM z CA huba (w kontenerze `ots`), najwyżej 64 KiB. |
+| `OTS_FEDERATION_HUB_CA_PEM` | CA huba wpisane wprost, zamiast pliku. Tylko poza Compose: fragment Compose tej zmiennej nie przekazuje. Ustaw jedną z dwóch zmiennych CA. |
 
-Hub ze zmiennych wymaga adresu i CA. Gdy CA huba jest też CA partnera federacji bezpośredniej,
+Hub ze zmiennych wymaga adresu i CA. CA huba to jeden albo kilka certyfikatów CA w PEM. Każdy blok
+musi być poprawnym certyfikatem CA, inaczej wtyczka odrzuca całe CA. Gdy CA huba jest też CA partnera federacji bezpośredniej,
 wtyczka nie używa tego huba i pokazuje ostrzeżenie. Na ekranie i przez API taki hub dostaje
 odmowę `409 hub_ca_taken`.
 
 `OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME` i `OTS_FEDERATION_SERVER_PORT`
 czyta też usługa `federation-daemon` w trybie `external`. Znaczą tam to samo, więc jeden plik `.env`
 ustawia wtyczkę i demona.
+
+Gdy na ekranie zmienisz tylko adres albo nazwę TLS huba i zostawisz pole CA puste, wtyczka zapisze
+na ekranie CA wzięte ze zmiennej. Od tej chwili zmiana pliku z `OTS_FEDERATION_HUB_CA_FILE` nie
+działa, dopóki nie przywrócisz ustawień domyślnych.
+
+Gdy zmienne wdrożenia łamią reguły federacji, wtyczka nic nie blokuje, ale pokazuje ostrzeżenie.
+Dotyczy to dwóch przypadków: rola serwera wyłączona przy federacjach przychodzących oraz brak nazwy
+serwera przy hubie albo federacjach. Zmiana portu roli serwera nie daje ostrzeżenia: podaj nowy
+port partnerom federacji przychodzących.
 
 ### Przywracanie ustawień domyślnych
 
@@ -91,14 +107,17 @@ przywróceniu:
 - serwer nie miałby nazwy, a istnieje hub albo federacja (`409 restore_needs_server_name`).
 
 Gdy zmienia się nazwa serwera, hub albo port roli serwera, wtyczka uruchamia demona ponownie.
+Partnerzy znają nas po nazwie serwera. Okno potwierdzenia podaje nową nazwę, gdy przywrócenie ją
+zmienia, a federacje istnieją.
 
 ### Aktualizacja z wersji 0.2
 
 Wersja 0.3 zapisuje `state.json` w nowym formacie (wersja 2). Nazwa serwera, hub i rola serwera
 z wersji 0.2 stają się ustawieniami zapisanymi na ekranie i działają jak dotąd. Rola serwera
 wyłączona w 0.2 zostaje wyłączona. Nową rolę domyślną (włączoną) dostaniesz po przywróceniu
-ustawień domyślnych. Wersja 0.2 nie czyta nowego formatu: przed powrotem do 0.2 odtwórz kopię
-zapasową zrobioną przed aktualizacją.
+ustawień domyślnych. Przed pierwszym zapisem w nowym formacie wtyczka kopiuje stary plik do
+`state.v1.json` (raz, uprawnienia 0600). Wersja 0.2 nie czyta nowego formatu: przed powrotem do 0.2
+zastąp `state.json` plikiem `state.v1.json`.
 
 ## Docker
 
@@ -149,11 +168,15 @@ poza sieć Compose: diagnostyka nie ma logowania.
 W trybie `subprocess` zmienne `FED_*` ustawia wtyczka. W trybie `external` fragment Compose ustawia
 je sam, a Ty podajesz w `.env`:
 
-- `OTS_FEDERATION_SERVER_NAME`: nazwa serwera. Starsza nazwa `OTS_FEDERATION_ENV_NAME` nadal działa
-  i ma pierwszeństwo dla demona. Wtyczka czyta tylko `OTS_FEDERATION_SERVER_NAME`,
+- `OTS_FEDERATION_SERVER_NAME`: nazwa serwera. Tryb `external` nie działa bez konfiguracji: demon
+  nie bierze nazwy z `OTS_FQDN`, więc tę zmienną musisz ustawić. Starsza nazwa `OTS_FEDERATION_ENV_NAME`
+  nadal działa i ma pierwszeństwo dla demona. Wtyczka jej nie czyta: jeśli różni się od
+  `OTS_FEDERATION_SERVER_NAME`, wtyczka i demon używają różnych nazw. Usuń ją z `.env`,
 - `OTS_FEDERATION_HUB_ADDRESS`, `OTS_FEDERATION_HUB_SERVER_NAME`: adres huba i jego nazwa TLS. Potrzebne tylko
   wtedy, gdy federujesz przez hub. Przy samych połączeniach bezpośrednich zostaw je puste.
-  Wtyczka czyta te same zmienne. Nie zmieniaj huba na ekranie: demon w trybie `external` nie czyta go z wtyczki,
+  Wtyczka czyta te same zmienne. Nie zmieniaj huba na ekranie: demon w trybie `external` nie czyta go z wtyczki.
+  Gdy wtyczka odrzuci hub, bo jego CA jest CA partnera, demon nadal dostaje `FED_HUB_ADDRESS`, ale nie
+  łączy się z hubem, bo wtyczka nie zapisała pliku CA huba,
 - `OTS_RABBITMQ_USERNAME`, `OTS_RABBITMQ_PASSWORD` (oraz `OTS_RABBITMQ_SERVER_ADDRESS`, domyślnie `rabbitmq`): dostęp do RabbitMQ,
 - `OTS_FEDERATION_COT_HOST`: ta sama nazwa usługi CoT SSL co dla wtyczki,
 - `OTS_FEDERATION_DATA`: nazwa wolumenu (albo ścieżka katalogu) zamontowanego jako `/app/ots` w oficjalnym `compose.yaml`; musi się zgadzać, inaczej demon nie zobaczy CA ani plików federacji.

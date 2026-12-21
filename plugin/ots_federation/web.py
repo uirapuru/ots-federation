@@ -38,7 +38,7 @@ from .daemon_files import write_daemon_files
 from .i18n import MESSAGES, pick_language, text
 from .pki import CaMissing, ensure_federation_ca, fingerprint, issue_hub_identity, issue_server_identity
 from . import settings as layers
-from .settings import SERVER_NAME_PATTERN, Defaults, ca_digests, hub_conflicts
+from .settings import SERVER_NAME_PATTERN, Defaults, ca_digests, hub_ca_bundle, hub_conflicts, normalize_server_name
 from .state import Federation, HubSettings, Saved, Scope, ServerRole, State, StateError, StateStore
 
 logger = logging.getLogger(__name__)
@@ -672,11 +672,16 @@ class FederationService:
             hub = None
         else:
             server_name = body.get("server_name")
-            if not isinstance(server_name, str) or not SERVER_NAME_PATTERN.fullmatch(server_name.strip()):
+            server_name = normalize_server_name(server_name) if isinstance(server_name, str) else None
+            if server_name is None or not SERVER_NAME_PATTERN.fullmatch(server_name):
                 raise Rejected(422, "bad_hub_server_name")
             address = _hub_address(body.get("address"))
             # An empty CA keeps the one already set, so the address can change without re-pasting it.
-            ca_pem = None if not body.get("ca_pem") else _pem(body.get("ca_pem"), "bad_hub_ca")
+            ca_pem = None
+            if body.get("ca_pem"):
+                ca_pem = hub_ca_bundle(body.get("ca_pem"))
+                if ca_pem is None:
+                    raise Rejected(422, "bad_hub_ca")
             hub = HubSettings(address, server_name.strip(), ca_pem or "")
 
         def mutate(state: State) -> None:
@@ -700,9 +705,9 @@ class FederationService:
 
     def set_server_name(self, body: dict, author: str) -> str:
         name = body.get("name")
-        if not isinstance(name, str) or not SERVER_NAME_PATTERN.fullmatch(name.strip()):
+        name = normalize_server_name(name) if isinstance(name, str) else None
+        if name is None or not SERVER_NAME_PATTERN.fullmatch(name):
             raise Rejected(422, "bad_server_name")
-        name = name.strip()
 
         def mutate(state: State) -> None:
             state.saved.server_name = name
@@ -823,6 +828,8 @@ def _federation_dict(federation: Federation, viewers: list[str] | None = None,
 def _settings_dict(state: State, language: str) -> dict:
     """Where each server setting comes from, what is saved, what is wrong (for /state)."""
     return {"server_role_active": role_port(state) != 0, "sources": dict(state.sources),
+            # What "restore defaults" would set: the screen warns before our name changes.
+            "default_server_name": state.default_server_name,
             "saved_settings": state.saved.keys(),
             "settings_problems": [{"code": p.code, "variable": p.variable,
                                    "message": text(language, p.code, variable=p.variable)}

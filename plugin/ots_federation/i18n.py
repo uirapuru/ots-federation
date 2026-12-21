@@ -35,7 +35,7 @@ MESSAGES = {
         "incoming_group_exists": "Group {group} already exists on this server. Partner data needs a new group "
                                  "(or the incoming group of another federation).",
         "server_name_required": "Set our server name first: partners and the hub know this server by it.",
-        "server_name_missing": "Our server name is not set: OTS_FQDN does not give it. Set it under Server and hub before adding a hub or a direct federation.",
+        "server_name_missing": "Our server name is not set: OTS_FQDN is not set or not valid. Set it under Server and hub before adding a hub or a direct federation.",
         "scope_incoming_warning": "{group} receives data from partner {partner}: with this group checked we will pass it on.",
         "bad_link": "The connection is either direct or through the hub.",
         "bad_direction": "Choose who opens the connection: we or the partner.",
@@ -182,6 +182,12 @@ MESSAGES = {
                                     "on this screen will be removed. Federations stay.",
         "restored_defaults": "Default settings restored.",
         "nothing_saved": "Nothing is saved on this screen: the server uses default settings.",
+        "inbound_without_role": "The server role is off, but partners connect to us in some federations. "
+                                "Those federations do not work. Turn the server role on.",
+        "federations_without_name": "Our server name is not set, but the hub or federations need it. "
+                                    "They do not work until you set the name.",
+        "restore_defaults_rename": "Our server name changes from {old} to {new}. Partners know us by the "
+                                   "old name: give them the new one.",
     },
     "pl": {
         "csrf": "Strona wygasła. Odśwież ją i spróbuj ponownie.",
@@ -213,7 +219,7 @@ MESSAGES = {
         "incoming_group_exists": "Grupa {group} już jest na tym serwerze. Dane partnera trafiają do nowej grupy "
                                  "(albo do grupy przychodzącej innej federacji).",
         "server_name_required": "Najpierw ustaw nazwę naszego serwera: partnerzy i hub znają nas pod tą nazwą.",
-        "server_name_missing": "Nazwa naszego serwera nie jest ustawiona: OTS_FQDN jej nie podaje. Ustaw ją w zakładce Serwer i hub, zanim dodasz hub albo federację bezpośrednią.",
+        "server_name_missing": "Nazwa naszego serwera nie jest ustawiona: OTS_FQDN jest puste albo błędne. Ustaw ją w zakładce Serwer i hub, zanim dodasz hub albo federację bezpośrednią.",
         "scope_incoming_warning": "Do {group} trafia ruch partnera {partner}. Jeśli ją zaznaczysz, ruch partnera {partner} pójdzie dalej.",
         "bad_link": "Połączenie jest bezpośrednie albo przez hub.",
         "bad_direction": "Wybierz, kto nawiązuje połączenie: my czy partner.",
@@ -359,6 +365,12 @@ MESSAGES = {
                                     "zapisane na tym ekranie znikną. Federacje zostają.",
         "restored_defaults": "Przywrócono ustawienia domyślne.",
         "nothing_saved": "Na tym ekranie nic nie zapisano: serwer działa na ustawieniach domyślnych.",
+        "inbound_without_role": "Rola serwera jest wyłączona, a partnerzy łączą się do nas w części federacji. "
+                                "Te federacje nie działają. Włącz rolę serwera.",
+        "federations_without_name": "Nazwa naszego serwera nie jest ustawiona, a hub albo federacje jej potrzebują. "
+                                    "Nie działają, dopóki nie ustawisz nazwy.",
+        "restore_defaults_rename": "Nazwa naszego serwera zmieni się z {old} na {new}. Partnerzy znają nas "
+                                   "pod starą nazwą: przekaż im nową.",
     },
 }
 

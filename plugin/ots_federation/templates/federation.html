@@ -491,7 +491,11 @@
       .catch(function (e) { notice(e.message, "error"); });
   });
   $("x-restore").addEventListener("click", function () {
-    if (!confirm(T.restore_defaults_confirm)) return;
+    var question = T.restore_defaults_confirm;
+    var next = state ? state.default_server_name : "";
+    if (state && state.federations.length && next !== state.server_name)
+      question += "\n\n" + fmt("restore_defaults_rename", {old: state.server_name || "–", new: next || "–"});
+    if (!confirm(question)) return;
     $("x-restore").disabled = true;
     request("POST", "/restore-defaults")
       .then(function () { notice(T.restored_defaults, "note"); refresh(); })
