@@ -893,3 +893,12 @@ def test_state_survives_daemon_status_that_is_not_an_object(client_admin, env, p
         response = client_admin.get("/state")
         assert response.status_code == 200, raw
         assert response.get_json()["federations"][0]["group"]
+
+
+def test_ui_hides_server_name_note_when_federations_without_name_problem_shown(client_admin):
+    """Both the settings problem and the older note would say the same thing: the screen shows
+    server_name_missing only when federations_without_name is not among the problems."""
+    html = client_admin.get("/ui", **{"Accept-Language": "en"}).get_data(as_text=True)
+    assert '"federations_without_name"' in html
+    line = next(l for l in html.splitlines() if "T.server_name_missing" in l)
+    assert "withoutName" in line, line

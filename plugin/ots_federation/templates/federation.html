@@ -254,7 +254,8 @@
     banner.querySelectorAll(".sticky").forEach(function (n) { n.remove(); });
     [s.ca_error, s.state_error].forEach(function (m) { if (m) banner.appendChild(el("div", {class: "error sticky", text: m})); });
     (s.settings_problems || []).forEach(function (p) { banner.appendChild(el("div", {class: "warn sticky", text: p.message})); });
-    if (!s.state_error && !s.server_name) banner.appendChild(el("div", {class: "note sticky", text: T.server_name_missing}));
+    var withoutName = (s.settings_problems || []).some(function (p) { return p.code === "federations_without_name"; });
+    if (!s.state_error && !s.server_name && !withoutName) banner.appendChild(el("div", {class: "note sticky", text: T.server_name_missing}));
   }
 
   function missionPicker(box, s, f) {
