@@ -9,6 +9,8 @@ import atexit
 import os
 from pathlib import Path
 
+import gevent.lock
+
 from flask import jsonify
 from flask_security import current_user, roles_required
 from opentakserver.extensions import logger
@@ -54,6 +56,11 @@ class FederationPlugin(Plugin):
         self._atexit = False
         # Flask cannot unregister a blueprint: a disabled plugin answers 404 (before_request).
         self._enabled = False
+        # Start, stop and restart one at a time. They yield (database, waiting for the old
+        # daemon to exit), and two quick identity changes used to interleave: both saw no
+        # supervisor, both created one, the first was overwritten and never stopped.
+        # A gevent lock: owned per greenlet, and waiting yields instead of blocking the server.
+        self._daemon_lock = gevent.lock.RLock()
 
     def load_metadata(self) -> dict:
         # The OTS plugin page (OpenTAKServer-UI, pages/Plugin.tsx) calls about.project_url.forEach;
@@ -135,6 +142,10 @@ class FederationPlugin(Plugin):
     # -- daemon ----------------------------------------------------------------------
 
     def _start_daemon(self) -> None:
+        with self._daemon_lock:
+            self._start_daemon_locked()
+
+    def _start_daemon_locked(self) -> None:
         if self._supervisor is not None or self.blueprint is None:
             return
         try:
@@ -153,14 +164,17 @@ class FederationPlugin(Plugin):
             self._atexit = True
 
     def _stop_daemon(self) -> None:
-        supervisor, self._supervisor = self._supervisor, None
-        if supervisor is not None:
-            supervisor.stop()
+        with self._daemon_lock:
+            supervisor, self._supervisor = self._supervisor, None
+            if supervisor is not None:
+                supervisor.stop()
 
     def _restart_daemon(self) -> None:
-        """Hub and our name reach the daemon through its environment: restart it."""
-        self._stop_daemon()
-        self._start_daemon()
+        """Hub and our name reach the daemon through its environment: restart it. The state
+        is read after the stop, so the last of several quick changes wins."""
+        with self._daemon_lock:
+            self._stop_daemon()
+            self._start_daemon()
 
     def daemon_status(self) -> dict | None:
         return self._supervisor.status() if self._supervisor is not None else None

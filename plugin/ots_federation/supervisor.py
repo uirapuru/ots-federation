@@ -48,6 +48,29 @@ def _read_cmdline(pid: int) -> str | None:
         return None
 
 
+def _daemons_in(root: Path) -> list[int]:
+    """Daemon processes started in root (cwd = root, "-m ots_federation_daemon"), from /proc.
+    The pid file names only the last one; this also finds one a restart lost track of."""
+    found = []
+    target = str(Path(root).resolve())
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            if os.readlink(f"/proc/{entry}/cwd") != target:
+                continue
+        except OSError:
+            continue
+        cmdline = _read_cmdline(int(entry))
+        if cmdline is not None and DAEMON_MODULE in cmdline:
+            found.append(int(entry))
+    return sorted(found)
+
+
 @dataclass(frozen=True)
 class DaemonConfig:
     mode: Literal["subprocess", "external"]
@@ -107,7 +130,8 @@ def daemon_environment(app_config: Mapping, plugin_env: Mapping[str, str], root:
 class Supervisor:
     def __init__(self, root: Path, config: DaemonConfig, env: Mapping[str, str], *,
                  popen=subprocess.Popen, clock=time.monotonic, sleep=gevent.sleep,
-                 lock_sleep=gevent.sleep, kill=os.kill, read_cmdline=_read_cmdline) -> None:
+                 lock_sleep=gevent.sleep, kill=os.kill, read_cmdline=_read_cmdline,
+                 find_daemons=_daemons_in) -> None:
         self._root = Path(root)
         self._config = config
         self._env = dict(env)
@@ -117,10 +141,15 @@ class Supervisor:
         self._lock_sleep = lock_sleep
         self._kill = kill
         self._read_cmdline = read_cmdline
+        self._find_daemons = find_daemons
         self._lock_fd: int | None = None
         self._greenlet = None
         self._proc = None
         self._stopping = False
+        # True while the greenlet is inside popen: gevent's Popen yields after the fork (it waits
+        # for the exec), so a stop() then must not kill the greenlet, or the child it just forked
+        # runs on unsupervised, unknown to _proc and to the pid file.
+        self._spawning = False
         self._restarts = 0
         self._last_exit: str | None = None
 
@@ -176,11 +205,18 @@ class Supervisor:
             self._lock_sleep(LOCK_RETRY)
 
     def _reap_orphan(self) -> None:
-        """Terminate a daemon left over from a supervisor that died without stopping it."""
+        """Terminate daemons left over from a supervisor that died or lost track of them: the
+        one in the pid file and any other started in this data folder. Runs with the lock held,
+        so no live supervisor owns them."""
+        pids = set(self._find_daemons(self._root))
         try:
-            pid = int((self._root / PID_FILE).read_text().strip())
+            pids.add(int((self._root / PID_FILE).read_text().strip()))
         except (OSError, ValueError):
-            return
+            pass
+        for pid in sorted(pids):
+            self._reap(pid)
+
+    def _reap(self, pid: int) -> None:
         cmdline = self._read_cmdline(pid)
         if cmdline is None or DAEMON_MODULE not in cmdline:
             return
@@ -198,6 +234,11 @@ class Supervisor:
 
     def stop(self) -> None:
         self._stopping = True
+        deadline = self._clock() + STOP_TIMEOUT
+        while self._spawning and self._clock() < deadline:
+            gevent.sleep(0.05)
+        if self._spawning:
+            logger.warning("Federation daemon still starting after %ss; stopping anyway", STOP_TIMEOUT)
         proc = self._proc
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -253,6 +294,7 @@ class Supervisor:
             return f"daemon python not found: {python}"
         argv = [str(python), "-m", "ots_federation_daemon"]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **self._env}
+        self._spawning = True
         try:
             with open(self._root / LOG_FILE, "ab") as log:
                 os.fchmod(log.fileno(), 0o600)
@@ -261,6 +303,8 @@ class Supervisor:
                                    preexec_fn=_set_parent_death_signal)
         except OSError as exc:
             return f"cannot start daemon: {exc}"
+        finally:
+            self._spawning = False
         if count_restart:
             self._restarts += 1
         self._proc = proc

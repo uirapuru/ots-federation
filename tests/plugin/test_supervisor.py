@@ -333,3 +333,84 @@ def test_environment_without_hub_still_runs_daemon(tmp_path):
         assert "FED_HUB_ADDRESS" not in child_env and child_env["FED_SERVER_PORT"] == "9001"
     finally:
         supervisor.stop()
+
+
+class YieldingPopen(Popen):
+    """gevent's Popen yields after the fork while it waits for the exec: the child exists
+    before the call returns."""
+
+    def __init__(self):
+        super().__init__()
+        self.spawned = []
+
+    def __call__(self, argv, **kwargs):
+        proc = FakeProc(None)
+        self.spawned.append(proc)
+        self.calls.append((argv, kwargs))
+        gevent.sleep(0.05)
+        return proc
+
+
+def test_stop_during_spawn_terminates_the_new_daemon(tmp_path):
+    """Regression: two quick identity changes restarted the supervisor while its daemon was
+    still starting; the greenlet was killed inside Popen and the forked daemon kept running
+    next to the new one."""
+    popen = YieldingPopen()
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen, sleep=lambda s: None)
+    sup.start()
+    assert sup._spawning  # inside popen, the child already forked
+    sup.stop()
+    assert len(popen.spawned) == 1 and popen.spawned[0].terminated
+    assert sup.status()["running"] is False
+    assert not (tmp_path / "daemon.pid").exists()
+
+
+def test_restart_during_spawn_leaves_one_daemon(tmp_path):
+    first_popen, second_popen = YieldingPopen(), YieldingPopen()
+    first = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=first_popen, sleep=lambda s: None)
+    first.start()
+    first.stop()
+    second = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=second_popen, sleep=lambda s: None)
+    second.start()
+    try:
+        gevent.sleep(0.1)
+        running = [p for p in first_popen.spawned + second_popen.spawned if p.poll() is None]
+        assert running == second_popen.spawned and len(running) == 1
+        assert (tmp_path / "daemon.pid").read_text() == "4242"
+    finally:
+        second.stop()
+
+
+def test_orphans_found_in_proc_are_reaped_too(tmp_path):
+    """A daemon the pid file no longer names (a restart lost track of it) is found by its
+    working directory and terminated before a new one starts."""
+    (tmp_path / "daemon.pid").write_text("777")
+    fake = Kills({777: "/x/python -m ots_federation_daemon", 555: "/x/python -m ots_federation_daemon"})
+    popen = Popen()
+    sup = Supervisor(tmp_path, config(tmp_path), env_for(tmp_path), popen=popen, kill=fake.kill,
+                     read_cmdline=fake.read, find_daemons=lambda root: [555] if root == tmp_path else [])
+    sup.start()
+    try:
+        gevent.sleep(0.05)
+        assert sorted({pid for pid, _ in fake.signals}) == [555, 777]
+        assert len(popen.calls) == 1
+    finally:
+        sup.stop()
+
+
+def test_daemons_in_finds_a_real_process_by_its_folder(tmp_path):
+    import subprocess
+    import sys
+    from ots_federation.supervisor import _daemons_in
+    script = "import time; time.sleep(30)"
+    proc = subprocess.Popen([sys.executable, "-c", script, "ots_federation_daemon"], cwd=tmp_path)
+    try:
+        for _ in range(50):
+            if _daemons_in(tmp_path):
+                break
+            gevent.sleep(0.02)
+        assert _daemons_in(tmp_path) == [proc.pid]
+        assert _daemons_in(tmp_path / "other") == []
+    finally:
+        proc.kill()
+        proc.wait()
