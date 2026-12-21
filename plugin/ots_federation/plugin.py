@@ -16,6 +16,7 @@ from opentakserver.plugins.Plugin import Plugin
 
 from .ots_adapter import OtsAdapter
 from .supervisor import DaemonConfig, Supervisor, daemon_environment
+from . import api_token
 from .web import BASE, DISTRO, DaemonClient, create_blueprint
 
 VERSION = "0.2.0"
@@ -95,7 +96,8 @@ class FederationPlugin(Plugin):
             current_username=lambda: getattr(current_user, "username", None),
             default_server_name=lambda: default_server_name(app),
             daemon=DaemonClient(self._config.diag_url, self._config.metrics_url),
-            status=self.daemon_status, on_identity_change=lambda state: self._restart_daemon())
+            status=self.daemon_status, on_identity_change=lambda state: self._restart_daemon(),
+            token_source=api_token.token_source(os.environ), actor_prefix=api_token.actor_prefix(os.environ))
 
         @blueprint.before_request
         def refuse_when_disabled():

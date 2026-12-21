@@ -192,6 +192,37 @@ W wbudowanej federacji OTS (`/api/federation/*`) administrator partnera robi to:
 
 Po dłuższym wyłączeniu naszego serwera `fed_daemon` OTS 1.8.3 nie łączy się sam (zob. znane ograniczenia).
 
+## Token API (automatyzacja)
+
+Domyślnie trasy wtyczki przyjmują tylko zalogowanego administratora OTS z tokenem CSRF ekranu.
+Program, który zarządza federacjami za administratora (na przykład panel usługodawcy), może
+zamiast tego używać tokenu API:
+
+- `OTS_FEDERATION_API_TOKEN_FILE`: ścieżka do pliku z tokenem API, same znaki ASCII, co
+  najmniej 32. Bez tej zmiennej token API jest wyłączony. Plik jest czytany przy każdym
+  żądaniu, więc wymiana tokenu nie wymaga restartu.
+- `OTS_FEDERATION_API_ACTOR_PREFIX`: przedrostek autora zmian, domyślnie `api`. Wartość `ots`
+  jest zarezerwowana dla zmian z ekranu i zamienia się na `api`.
+
+Żądanie wysyła `Authorization: Bearer <token>` i opcjonalnie `X-Federation-Actor: <login>`
+(domyślnie `token`). Zmiana trafia do dziennika i pola `created_by` jako
+`<przedrostek>:<login>`. Login podaje posiadacz tokenu API, wtyczka go nie sprawdza.
+
+Token API otwiera tylko te trasy:
+
+- zmiany: `PUT /server`, `PUT /hub`, `PUT /server-role`, `POST /federations`,
+  `PUT /federations/<grupa>/scope|incoming|link`, `DELETE /federations/<grupa>`;
+- odczyt: `GET /state`, `GET /connection`, `GET /export-ca` (publiczny certyfikat CA).
+
+`/backup` (zawiera klucz prywatny CA), `/ui`, `/probe`, `/diag`, `/drops` i `/config` zostają
+tylko dla sesji administratora.
+
+Przy włączonym tokenie API żądanie z nagłówkiem `Bearer` nie korzysta z sesji: zły token albo
+nieczytelny plik daje 401, a token CSRF nie jest potrzebny. Przy wyłączonym tokenie API wtyczka
+ignoruje nagłówek `Authorization` i decyduje sesja. Token API daje pełne uprawnienia
+administratora federacji, więc trzymaj go jak hasło administratora i nie wystawiaj tras wtyczki
+do internetu bez TLS.
+
 ## Sprawdzenie
 
     docker run --rm --entrypoint /app/venv/bin/python ots-federation/ots:0.2.0 -m pip check

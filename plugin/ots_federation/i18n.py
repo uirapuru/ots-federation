@@ -26,6 +26,8 @@ MESSAGES = {
         "ca_missing": "The federation CA is missing or unreadable. Restore it from a backup; "
                       "a new CA would break trust with every partner.",
         "state_error": "The plugin state file cannot be read. Restore it from a backup.",
+        "token_refused": "The API token is wrong or the token file cannot be used.",
+        "bad_actor": "X-Federation-Actor may hold up to 64 letters, digits and the characters _ . @ -.",
         "daemon_unreachable": "The federation daemon does not answer.",
         "probe_busy": "A connection test is already running. Try again in a few seconds.",
         "apply_failed": "The change was saved but could not be applied: {detail}",
@@ -175,6 +177,8 @@ MESSAGES = {
         "ca_missing": "Brakuje CA federacji albo nie da się go odczytać. Przywróć je z kopii; "
                       "nowe CA zerwałoby zaufanie wszystkich partnerów.",
         "state_error": "Nie da się odczytać pliku stanu wtyczki. Przywróć go z kopii.",
+        "token_refused": "Zły token API albo plik tokenu nie nadaje się do użycia.",
+        "bad_actor": "X-Federation-Actor może mieć do 64 liter, cyfr i znaków _ . @ -.",
         "daemon_unreachable": "Demon federacji nie odpowiada.",
         "probe_busy": "Test połączenia już trwa. Spróbuj za kilka sekund.",
         "apply_failed": "Zmiana zapisana, ale nie udało się jej wprowadzić: {detail}",

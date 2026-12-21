@@ -1,7 +1,8 @@
 """Routes of the Federation screen under /api/plugins/ots-federation/.
 
 Every route requires the OTS administrator role (admin_guard); every change also needs the CSRF
-token of the screen. Each change follows one path (FederationService.change): CA check, state
+token of the screen. Routes registered with token=True also accept the optional token API
+(api_token.py). Each change follows one path (FederationService.change): CA check, state
 mutation, save, hub identity, technical accounts, daemon files. The daemon polls those files, so
 scope and incoming changes need no restart.
 """
@@ -32,6 +33,7 @@ from cryptography.x509.oid import NameOID
 from flask import Blueprint, Response, jsonify, render_template, request
 from markupsafe import Markup
 
+from . import api_token
 from .daemon_files import write_daemon_files
 from .i18n import MESSAGES, pick_language, text
 from .pki import CaMissing, ensure_federation_ca, fingerprint, issue_hub_identity, issue_server_identity
@@ -721,7 +723,8 @@ def _script_json(value) -> Markup:
 def _csrf_guard(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if request.method in CSRF_METHODS:
+        # A request that passed the API token check carries no session, so no CSRF risk.
+        if request.method in CSRF_METHODS and api_token.token_actor() is None:
             if not _FLASK_WTF:
                 return _error(400, "csrf")
             try:
@@ -771,19 +774,28 @@ def _federation_dict(federation: Federation, viewers: list[str] | None = None,
 
 def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Callable[[], str | None],
                      default_server_name: Callable[[], str], daemon, status: Callable[[], dict | None],
-                     on_identity_change: Callable[[State], None]) -> Blueprint:
+                     on_identity_change: Callable[[State], None],
+                     token_source: Callable[[], str | None] | None = None,
+                     actor_prefix: str = api_token.DEFAULT_ACTOR_PREFIX) -> Blueprint:
     """daemon: DaemonClient-like; status: supervisor status; on_identity_change: hub, our name or
-    the server role port changed (the daemon reads those from its environment, so it must restart)."""
+    the server role port changed (the daemon reads those from its environment, so it must restart);
+    token_source: api_token.token_source(), None keeps the routes session-only."""
     blueprint = Blueprint("ots_federation", __name__, template_folder="templates")
     service = FederationService(root, adapter, default_server_name=default_server_name)
     blueprint.service = service  # for the plugin (start-up sync)
 
+    token_guard = api_token.guard(admin_guard, token_source, _error)
+
     def author() -> str:
+        actor = api_token.token_actor()
+        if actor is not None:
+            return f"{actor_prefix}:{actor}"
         return "ots:" + (current_username() or "administrator")
 
-    def route(rule: str, methods=("GET",)):
+    def route(rule: str, methods=("GET",), token: bool = False):
+        """token: the route also accepts the token API (never for secrets or the screen)."""
         def register(view):
-            guarded = admin_guard(_csrf_guard(_handled(view)))
+            guarded = (token_guard if token else admin_guard)(_csrf_guard(_handled(view)))
             blueprint.add_url_rule(BASE + rule, view.__name__, guarded, methods=list(methods))
             return view
         return register
@@ -806,7 +818,7 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
         # The OTS plugin page reads this route; without it it asks for an OTS restart.
         return jsonify({})
 
-    @route("/state")
+    @route("/state", token=True)
     def state():
         result: dict = {"server_name": None, "hub": None, "server_role": None, "federations": [],
                         "ca_fingerprint": None,
@@ -842,13 +854,13 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
             result["ca_error"] = text(_language(), "ca_missing")
         return jsonify(result)
 
-    @route("/server", methods=("PUT",))
+    @route("/server", methods=("PUT",), token=True)
     def server():
         name = service.set_server_name(body(), author())
         on_identity_change(service.load())
         return jsonify({"server_name": name})
 
-    @route("/hub", methods=("PUT",))
+    @route("/hub", methods=("PUT",), token=True)
     def hub():
         settings = service.set_hub(body(), author())
         on_identity_change(service.load())
@@ -856,7 +868,7 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
             "address": settings.address, "server_name": settings.server_name,
             "ca_fingerprint": _safe_fingerprint(settings.ca_pem)}})
 
-    @route("/federations", methods=("POST",))
+    @route("/federations", methods=("POST",), token=True)
     def create():
         federation = service.create(body(), author())
         response = jsonify({"federation": _federation_dict(
@@ -864,29 +876,29 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
         response.status_code = 201
         return response
 
-    @route("/federations/<group>/scope", methods=("PUT",))
+    @route("/federations/<group>/scope", methods=("PUT",), token=True)
     def scope(group: str):
         federation = service.set_scope(group, body(), author())
         return jsonify({"federation": _federation_dict(federation, adapter.get_viewers(federation.incoming_group))})
 
-    @route("/federations/<group>/incoming", methods=("PUT",))
+    @route("/federations/<group>/incoming", methods=("PUT",), token=True)
     def incoming(group: str):
         federation = service.set_incoming(group, body(), author())
         return jsonify({"federation": _federation_dict(federation, adapter.get_viewers(federation.incoming_group))})
 
-    @route("/federations/<group>/link", methods=("PUT",))
+    @route("/federations/<group>/link", methods=("PUT",), token=True)
     def link(group: str):
         federation = service.set_link(group, body(), author())
         return jsonify({"federation": _federation_dict(federation, adapter.get_viewers(federation.incoming_group))})
 
-    @route("/server-role", methods=("PUT",))
+    @route("/server-role", methods=("PUT",), token=True)
     def server_role():
         role, restart = service.set_server_role(body(), author())
         if restart:
             on_identity_change(service.load())
         return jsonify({"server_role": {"enabled": role.enabled, "port": role.port}})
 
-    @route("/connection")
+    @route("/connection", token=True)
     def connection():
         """What the partner's administrator needs to point their server at ours."""
         current = service.load()
@@ -895,7 +907,7 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
                         "enabled": current.server_role.enabled, "ca_pem": ca.decode("ascii"),
                         "ca_fingerprint": fingerprint(ca)})
 
-    @route("/federations/<group>", methods=("DELETE",))
+    @route("/federations/<group>", methods=("DELETE",), token=True)
     def delete(group: str):
         service.delete(group, author())
         return jsonify({"deleted": group})
@@ -928,7 +940,7 @@ def create_blueprint(*, root: Path, adapter, admin_guard, current_username: Call
         return Response(service.backup(), mimetype="application/gzip", headers={
             "Content-Disposition": f'attachment; filename="ots-federation-backup-{stamp}.tar.gz"'})
 
-    @route("/export-ca")
+    @route("/export-ca", token=True)
     def export_ca():
         return Response(service.ca_pem(), mimetype="application/x-pem-file", headers={
             "Content-Disposition": 'attachment; filename="ots-federation-ca.pem"'})
