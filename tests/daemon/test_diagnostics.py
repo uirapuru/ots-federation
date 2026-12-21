@@ -638,3 +638,27 @@ def test_probe_reports_rejected_client_certificate_under_tls13(tmp_path, kind):
     accepted = asyncio.run(scenario(material.client_ca.cert_pem))
     assert accepted["ok"] is True and accepted["error"] is None and accepted["ms"] >= 0
     assert "rejected" not in accepted
+
+
+def test_probe_direct_ms_excludes_accept_wait(tmp_path, monkeypatch):
+    from ots_federation_daemon import peer_name
+    from tests.daemon.tls_material import peer_material
+
+    async def slow_accept(reader):
+        await asyncio.sleep(0.6)
+        return None
+
+    monkeypatch.setattr(peer_name, "check_accepted", slow_accept)
+
+    async def scenario():
+        material = peer_material("takserver", ("peer.example",))
+        tls = write_sidecar_tls(tmp_path / "tls", material)
+        server, port, _ = await start_fake_hub(material)
+        try:
+            return await probe_direct(f"127.0.0.1:{port}", material.hub_ca.cert_pem.encode(), tls)
+        finally:
+            await server.stop(0)
+
+    result = asyncio.run(scenario())
+    assert result["ok"] is True, result
+    assert result["ms"] < 400, result

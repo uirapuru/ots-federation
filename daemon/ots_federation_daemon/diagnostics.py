@@ -256,10 +256,13 @@ async def probe_direct(address: str, root_ca: bytes, tls_dir: Path, *,
     try:
         host, port = split_address(address)
         tls_dir = Path(tls_dir)
+
+        def handshake_done() -> None:
+            result["ms"] = round((loop.time() - started) * 1000, 1)
+
         name = await discover_server_name(host, port, root_ca, (tls_dir / "tls.crt").read_bytes(),
                                           (tls_dir / "tls.key").read_bytes(), timeout=timeout,
-                                          confirm_accepted=True)
-        result["ms"] = round((loop.time() - started) * 1000, 1)
+                                          confirm_accepted=True, on_handshake=handshake_done)
         result["ok"] = True
         result["serverName"] = clip(name)
     except ClientCertRejected as exc:
@@ -267,6 +270,8 @@ async def probe_direct(address: str, root_ca: bytes, tls_dir: Path, *,
         result["rejected"] = True
     except Exception as exc:
         result["error"] = clip(f"{type(exc).__name__}: {exc}")
+    if not result["ok"]:
+        result["ms"] = None
     return result
 
 

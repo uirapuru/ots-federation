@@ -11,6 +11,7 @@ import ipaddress
 import os
 import ssl
 import tempfile
+from typing import Callable
 
 
 # Under TLS 1.3 the server checks our client certificate after our side of the
@@ -86,9 +87,11 @@ def _context(root_ca: bytes, cert_chain: bytes, key: bytes) -> ssl.SSLContext:
 
 async def discover_server_name(host: str, port: int, root_ca: bytes, cert_chain: bytes,
                                key: bytes, *, timeout: float = 10.0,
-                               confirm_accepted: bool = False) -> str:
+                               confirm_accepted: bool = False,
+                               on_handshake: Callable[[], None] | None = None) -> str:
     """confirm_accepted: also wait briefly to see whether the server keeps the connection
-    (connection test); the outbound link skips it, gRPC reports a rejection itself."""
+    (connection test); the outbound link skips it, gRPC reports a rejection itself.
+    on_handshake: called right after the TLS handshake, before that wait."""
     ctx = _context(root_ca, cert_chain, key)
     try:
         ipaddress.ip_address(host)
@@ -100,6 +103,8 @@ async def discover_server_name(host: str, port: int, root_ca: bytes, cert_chain:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=ctx, server_hostname=sni or ""), timeout)
         cert = writer.get_extra_info("ssl_object").getpeercert()
+        if on_handshake is not None:
+            on_handshake()
         if confirm_accepted:
             rejected = await check_accepted(reader)
             if rejected:
